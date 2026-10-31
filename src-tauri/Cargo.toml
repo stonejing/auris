@@ -1,0 +1,17 @@
+[package]
+name = "auris-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "auris"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+auris-core = { path = "../crates/core" }
+auris-server = { path = "../crates/server" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1.54.1", features = ["net"] }
