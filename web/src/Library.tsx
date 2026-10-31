@@ -116,13 +116,20 @@ function loadPrefs(): Prefs {
   }
 }
 
-export function Library({ onOpen }: { onOpen: (id: number) => void }) {
+export function Library({
+  onOpen,
+  settings,
+  onSettingsChange,
+}: {
+  onOpen: (id: number) => void;
+  settings: SettingsView | null;
+  onSettingsChange: (patch: Partial<SettingsView["settings"]>) => void;
+}) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [prefs, setPrefs] = useState(loadPrefs);
   const [drawer, setDrawer] = useState(false);
-  const [settings, setSettings] = useState<SettingsView | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
@@ -166,14 +173,6 @@ export function Library({ onOpen }: { onOpen: (id: number) => void }) {
   const openSettings = () => {
     setSettingsOpen(true);
     setDrawer(false);
-    if (!settings) api.settings().then(setSettings, (e: Error) => setError(e.message));
-  };
-
-  const changeSettings = (patch: Partial<SettingsView["settings"]>) => {
-    if (!settings) return;
-    const next = { ...settings, settings: { ...settings.settings, ...patch } };
-    setSettings(next);
-    api.saveSettings(next.settings).catch(() => undefined);
   };
 
   if (error) return <div className="center-note">无法读取书库：{error}</div>;
@@ -282,7 +281,7 @@ export function Library({ onOpen }: { onOpen: (id: number) => void }) {
       </div>
 
       {settingsOpen && settings && (
-        <SettingsPanel settings={settings} onChange={changeSettings} onClose={() => setSettingsOpen(false)} />
+        <SettingsPanel settings={settings} onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>
   );

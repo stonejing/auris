@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 
+use crate::translate::GeminiConfig;
 use crate::tts::AzureConfig;
 
 #[derive(Debug, Clone)]
@@ -18,24 +20,50 @@ pub struct Config {
     pub bind: IpAddr,
     pub port: u16,
     pub azure: Option<AzureConfig>,
+    pub gemini: Option<GeminiConfig>,
+}
+
+/// `%APPDATA%uris\config.json`. Secrets live here, never in the repository.
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    library: Option<PathBuf>,
+    calibre_dir: Option<PathBuf>,
+    azure: Option<AzureConfig>,
+    gemini: Option<GeminiConfig>,
+}
+
+impl FileConfig {
+    fn load(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
 }
 
 pub const DEFAULT_PORT: u16 = 7341;
 
 impl Config {
-    /// Environment overrides: `AURIS_LIBRARY`, `AURIS_CALIBRE_DIR`, `AURIS_BIND`,
-    /// `AURIS_PORT`, `AURIS_AZURE_KEY` + `AURIS_AZURE_REGION`.
+    /// Reads `config.json`, then applies environment overrides: `AURIS_LIBRARY`,
+    /// `AURIS_CALIBRE_DIR`, `AURIS_BIND`, `AURIS_PORT`, `AURIS_AZURE_KEY` +
+    /// `AURIS_AZURE_REGION`, `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`.
     pub fn from_env() -> Result<Self> {
-        let library = match std::env::var_os("AURIS_LIBRARY") {
-            Some(p) => PathBuf::from(p),
-            None => calibre_library().context("set AURIS_LIBRARY to your Calibre library folder")?,
-        };
         let data_dir = dirs::config_dir().context("no %APPDATA%")?.join("auris");
         let cache_dir = dirs::cache_dir().context("no %LOCALAPPDATA%")?.join("auris");
-        let calibre_dir = std::env::var_os("AURIS_CALIBRE_DIR").map(PathBuf::from).or_else(find_calibre);
+        let file = FileConfig::load(&data_dir)?;
+        let library = match std::env::var_os("AURIS_LIBRARY").map(PathBuf::from).or(file.library) {
+            Some(p) => p,
+            None => calibre_library().context("set AURIS_LIBRARY to your Calibre library folder")?,
+        };
+        let calibre_dir =
+            std::env::var_os("AURIS_CALIBRE_DIR").map(PathBuf::from).or(file.calibre_dir).or_else(find_calibre);
         let bind = std::env::var("AURIS_BIND").ok().and_then(|s| s.parse().ok()).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let port = std::env::var("AURIS_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_PORT);
-        Ok(Self { library, data_dir, cache_dir, calibre_dir, bind, port, azure: AzureConfig::from_env() })
+        let azure = AzureConfig::from_env().or(file.azure);
+        let gemini = GeminiConfig::from_env().or(file.gemini);
+        Ok(Self { library, data_dir, cache_dir, calibre_dir, bind, port, azure, gemini })
     }
 }
 

@@ -9,6 +9,9 @@ const PATHS: Record<string, string> = {
   "skip-back": "M11 6l-7 6 7 6zM20 6l-7 6 7 6z",
   "skip-forward": "M13 6l7 6-7 6zM4 6l7 6-7 6z",
   moon: "M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z",
+  note: "M5 4h10l4 4v12H5zM14 4v5h5M8 13h8M8 17h5",
+  copy: "M9 9h11v11H9zM5 15V4h11",
+  translate: "M4 5h9M8.5 3v2M6 5c.5 3 3 6 6 7M11 5c-.5 3-3 6-6.5 7.5M13 21l4-9 4 9M14.5 18h5",
   close: "M6 6l12 12M18 6L6 18",
   target: "M12 3v3M12 18v3M3 12h3M18 12h3M12 8a4 4 0 100 8 4 4 0 000-8z",
 };

@@ -1,6 +1,9 @@
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
+import { api, type BookDetail, type SettingsView } from "./api";
+import { Engine } from "./engine";
 import { Library } from "./Library";
+import { MiniPlayer } from "./MiniPlayer";
 import { Player } from "./Player";
 import "./styles.css";
 
@@ -10,8 +13,19 @@ function parseRoute(): number | null {
   return m ? Number(m[1]) : null;
 }
 
+/** The book being listened to. It outlives the player page, so audio keeps going anywhere in the app. */
+export interface Session {
+  book: BookDetail;
+  engine: Engine;
+}
+
 function App() {
   const [bookId, setBookId] = useState(parseRoute);
+  const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const loading = useRef<number | null>(null);
 
   useEffect(() => {
     const onHash = () => setBookId(parseRoute());
@@ -19,11 +33,145 @@ function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  return bookId === null ? (
-    <Library onOpen={(id) => (window.location.hash = `#/book/${id}`)} />
-  ) : (
-    <Player key={bookId} bookId={bookId} onBack={() => (window.location.hash = "#/")} />
+  useEffect(() => {
+    api.settings().then(setSettings, () => undefined);
+  }, []);
+
+  // Opening a different book replaces the session (and stops the old book).
+  useEffect(() => {
+    if (bookId === null || sessionRef.current?.book.id === bookId || loading.current === bookId) return;
+    loading.current = bookId;
+    setOpenError(null);
+    Promise.all([api.book(bookId), api.outline(bookId), api.settings()]).then(
+      ([book, outline, s]) => {
+        if (loading.current !== bookId) return;
+        loading.current = null;
+        sessionRef.current?.engine.destroy();
+        const next = { book, engine: new Engine(bookId, outline, book.progress?.seq ?? 0, s.settings.rate) };
+        sessionRef.current = next;
+        setSession(next);
+        setSettings(s);
+      },
+      (e: Error) => {
+        if (loading.current !== bookId) return;
+        loading.current = null;
+        setOpenError(e.message);
+      },
+    );
+  }, [bookId]);
+
+  const goLibrary = useCallback(() => {
+    window.location.hash = "#/";
+  }, []);
+  const goBook = useCallback((id: number) => {
+    window.location.hash = `#/book/${id}`;
+  }, []);
+
+  const changeSettings = useCallback((patch: Partial<SettingsView["settings"]>) => {
+    setSettings((cur) => {
+      if (!cur) return cur;
+      const next = { ...cur, settings: { ...cur.settings, ...patch } };
+      api.saveSettings(next.settings).catch(() => undefined);
+      return next;
+    });
+    const engine = sessionRef.current?.engine;
+    if (!engine) return;
+    if (patch.rate !== undefined) engine.setRate(patch.rate);
+    else engine.resetVoices();
+  }, []);
+
+  const closeSession = useCallback(() => {
+    sessionRef.current?.engine.destroy();
+    sessionRef.current = null;
+    setSession(null);
+  }, []);
+
+  let view;
+  if (bookId === null) {
+    view = <Library onOpen={goBook} settings={settings} onSettingsChange={changeSettings} />;
+  } else if (session?.book.id === bookId && settings) {
+    view = (
+      <Player
+        engine={session.engine}
+        book={session.book}
+        settings={settings}
+        onSettingsChange={changeSettings}
+        onBack={goLibrary}
+      />
+    );
+  } else if (openError) {
+    view = (
+      <div className="center-note">
+        <p>无法打开：{openError}</p>
+        <button className="btn" onClick={goLibrary}>
+          返回书库
+        </button>
+      </div>
+    );
+  } else {
+    view = <div className="center-note">正在解析这本书…（首次打开需要几秒）</div>;
+  }
+
+  const showMini = session !== null && session.book.id !== bookId;
+  return (
+    <div className="app">
+      <div className="view">{view}</div>
+      {showMini && <MiniPlayer session={session} onOpen={() => goBook(session.book.id)} onClose={closeSession} />}
+      {session && <MediaControls session={session} />}
+    </div>
   );
+}
+
+/** Media keys, the OS "now playing" card and keyboard shortcuts, wherever you are in the app. */
+function MediaControls({ session }: { session: Session }) {
+  const { engine, book } = session;
+  const state = useSyncExternalStore(engine.subscribe, engine.getState);
+  const chapterTitle = engine.chapterInfo(engine.chapterIndexOf(state.seq))?.title;
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: chapterTitle ?? book.title,
+      artist: book.authors.join("、"),
+      album: book.title,
+      artwork: book.has_cover ? [{ src: api.coverUrl(book.id), type: "image/jpeg" }] : [],
+    });
+  }, [book, chapterTitle]);
+
+  useEffect(() => {
+    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = state.playing ? "playing" : "paused";
+  }, [state.playing]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    ms.setActionHandler("play", () => void engine.play());
+    ms.setActionHandler("pause", () => engine.pause());
+    ms.setActionHandler("nexttrack", () => void engine.advance(1));
+    ms.setActionHandler("previoustrack", () => void engine.advance(-1));
+    return () => {
+      for (const a of ["play", "pause", "nexttrack", "previoustrack"] as const) ms.setActionHandler(a, null);
+    };
+  }, [engine]);
+
+  // Space play/pause, ←/→ sentence, PageUp/PageDown chapter — except while typing.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target;
+      if (t instanceof HTMLInputElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        engine.toggle();
+      } else if (e.key === "ArrowRight") void engine.advance(1);
+      else if (e.key === "ArrowLeft") void engine.advance(-1);
+      else if (e.key === "PageDown") engine.jumpChapter(1);
+      else if (e.key === "PageUp") engine.jumpChapter(-1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [engine]);
+
+  return null;
 }
 
 createRoot(document.getElementById("root")!).render(

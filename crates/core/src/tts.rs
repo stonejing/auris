@@ -33,10 +33,16 @@ pub struct Clip {
     pub ext: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, serde::Deserialize)]
 pub struct AzureConfig {
     pub key: String,
     pub region: String,
+}
+
+impl std::fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureConfig").field("region", &self.region).finish_non_exhaustive()
+    }
 }
 
 impl AzureConfig {

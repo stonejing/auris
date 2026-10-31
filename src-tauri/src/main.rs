@@ -7,6 +7,7 @@ use std::net::{SocketAddr, TcpListener};
 
 use auris_core::config::Config;
 use auris_server::{AppState, serve};
+use tauri::utils::config::BackgroundThrottlingPolicy;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 fn main() {
@@ -37,6 +38,8 @@ fn main() {
                 .title("Auris")
                 .inner_size(1200.0, 820.0)
                 .min_inner_size(420.0, 560.0)
+                // Keep moving to the next sentence while minimized or hidden.
+                .background_throttling(BackgroundThrottlingPolicy::Disabled)
                 .build()?;
             Ok(())
         })

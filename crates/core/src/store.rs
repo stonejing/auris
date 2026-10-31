@@ -49,6 +49,19 @@ pub struct Progress {
     pub updated_at: String,
 }
 
+/// A note on a passage. `seq` is the sentence the quote starts in; it keeps
+/// pointing at the same text as long as the book is not re-imported with
+/// different sentence boundaries.
+#[derive(Debug, Clone, Serialize)]
+pub struct Note {
+    pub id: i64,
+    pub book: i64,
+    pub seq: i64,
+    pub quote: String,
+    pub note: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     pub voice_zh: Option<String>,
@@ -78,6 +91,13 @@ CREATE TABLE IF NOT EXISTS segments(
 CREATE TABLE IF NOT EXISTS progress(
   book INTEGER PRIMARY KEY, seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, book INTEGER NOT NULL, seq INTEGER NOT NULL,
+  quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS notes_book ON notes(book, seq);
+CREATE TABLE IF NOT EXISTS translations(
+  key TEXT PRIMARY KEY, book INTEGER, seq INTEGER, text TEXT NOT NULL,
+  result TEXT NOT NULL, created_at TEXT NOT NULL);
 ";
 
 fn now() -> String {
@@ -223,6 +243,46 @@ impl Store {
         Ok(())
     }
 
+    pub fn notes(&self, book: i64) -> Result<Vec<Note>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, book, seq, quote, note, created_at FROM notes WHERE book = ?1 ORDER BY seq, id",
+        )?;
+        let rows = stmt.query_map([book], |r| {
+            Ok(Note { id: r.get(0)?, book: r.get(1)?, seq: r.get(2)?, quote: r.get(3)?, note: r.get(4)?, created_at: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_note(&self, book: i64, seq: i64, quote: &str, note: &str) -> Result<Note> {
+        let created_at = now();
+        self.conn.execute(
+            "INSERT INTO notes (book, seq, quote, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![book, seq, quote, note, created_at],
+        )?;
+        Ok(Note { id: self.conn.last_insert_rowid(), book, seq, quote: quote.into(), note: note.into(), created_at })
+    }
+
+    pub fn update_note(&self, id: i64, note: &str) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE notes SET note = ?2 WHERE id = ?1", params![id, note])? > 0)
+    }
+
+    pub fn delete_note(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM notes WHERE id = ?1", [id])? > 0)
+    }
+
+    /// A cached translation (JSON as returned to the client), keyed by [`crate::translate::cache_key`].
+    pub fn translation(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT result FROM translations WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn save_translation(&self, key: &str, book: Option<i64>, seq: Option<i64>, text: &str, result: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO translations VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![key, book, seq, text, result, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> Result<Settings> {
         let json: Option<String> =
             self.conn.query_row("SELECT value FROM settings WHERE key = 'settings'", [], |r| r.get(0)).optional()?;
@@ -264,6 +324,11 @@ mod tests {
         store.set_progress(7, 1).unwrap();
         let p = store.progress(7).unwrap().unwrap();
         assert_eq!((p.seq, p.total), (1, 2));
+        let n = store.add_note(7, 1, "世界！", "好句").unwrap();
+        assert!(store.update_note(n.id, "改过").unwrap());
+        assert_eq!(store.notes(7).unwrap()[0].note, "改过");
+        assert!(store.delete_note(n.id).unwrap());
+        assert!(store.notes(7).unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

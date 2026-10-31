@@ -10,13 +10,14 @@ use auris_core::calibre::{Book, Library};
 use auris_core::clean::Lang;
 use auris_core::config::Config;
 use auris_core::epub::BlockKind;
-use auris_core::store::{ChapterInfo, Progress, Settings, Store};
+use auris_core::store::{ChapterInfo, Note, Progress, Settings, Store};
+use auris_core::translate::{self, Gemini, Translation};
 use auris_core::tts::{Tts, Voice};
 use auris_core::import;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
@@ -28,6 +29,7 @@ pub struct AppState {
     lib: Library,
     store: Mutex<Store>,
     tts: Tts,
+    gemini: Option<Gemini>,
     import_lock: tokio::sync::Mutex<()>,
     books: Mutex<Option<(Instant, Arc<Vec<Book>>)>>,
 }
@@ -39,11 +41,13 @@ impl AppState {
         let lib = Library::open(&cfg.library)?;
         let store = Store::open(&cfg.data_dir.join("auris.db"))?;
         let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.azure.clone())?;
+        let gemini = cfg.gemini.clone().map(Gemini::new);
         Ok(Arc::new(Self {
             cfg,
             lib,
             store: Mutex::new(store),
             tts,
+            gemini,
             import_lock: tokio::sync::Mutex::new(()),
             books: Mutex::new(None),
         }))
@@ -84,8 +88,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/books/{id}/chapters/{idx}", get(chapter))
         .route("/books/{id}/tts/{seq}", get(tts_clip))
         .route("/books/{id}/progress", get(get_progress).put(put_progress))
+        .route("/books/{id}/notes", get(list_notes).post(add_note))
+        .route("/notes/{id}", patch(update_note).delete(delete_note))
         .route("/audio/{file}", get(audio))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/translate", post(translate_text))
         .with_state(state);
     Router::new()
         .nest("/api", api)
@@ -290,12 +297,14 @@ struct SettingsView {
     settings: Settings,
     voices: Vec<Voice>,
     defaults: HashMap<Lang, String>,
+    /// Whether a translation engine is configured.
+    translate: bool,
 }
 
 async fn get_settings(State(s): S) -> ApiResult<SettingsView> {
     let settings = s.store.lock().unwrap().settings()?;
     let defaults = [Lang::Zh, Lang::En, Lang::Ja].into_iter().map(|l| (l, s.tts.default_voice(l))).collect();
-    Ok(Json(SettingsView { settings, voices: s.tts.voices(), defaults }))
+    Ok(Json(SettingsView { settings, voices: s.tts.voices(), defaults, translate: s.gemini.is_some() }))
 }
 
 async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<StatusCode, ApiError> {
@@ -304,4 +313,97 @@ async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<Sta
     }
     s.store.lock().unwrap().set_settings(&settings)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_notes(State(s): S, Path(id): Path<i64>) -> ApiResult<Vec<Note>> {
+    Ok(Json(s.store.lock().unwrap().notes(id)?))
+}
+
+#[derive(Deserialize)]
+struct NewNote {
+    seq: i64,
+    quote: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn add_note(State(s): S, Path(id): Path<i64>, Json(body): Json<NewNote>) -> ApiResult<Note> {
+    let quote = body.quote.trim();
+    if quote.is_empty() {
+        return Err(ApiError::unprocessable("quote is empty"));
+    }
+    let store = s.store.lock().unwrap();
+    if store.segment(id, body.seq)?.is_none() {
+        return Err(ApiError::not_found("sentence not found"));
+    }
+    Ok(Json(store.add_note(id, body.seq, quote, body.note.trim())?))
+}
+
+#[derive(Deserialize)]
+struct NoteEdit {
+    note: String,
+}
+
+async fn update_note(State(s): S, Path(id): Path<i64>, Json(body): Json<NoteEdit>) -> Result<StatusCode, ApiError> {
+    if s.store.lock().unwrap().update_note(id, body.note.trim())? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("note not found"))
+    }
+}
+
+async fn delete_note(State(s): S, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
+    if s.store.lock().unwrap().delete_note(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("note not found"))
+    }
+}
+
+#[derive(Deserialize)]
+struct TranslateBody {
+    text: String,
+    /// The surrounding passage, used only to pick the right sense.
+    #[serde(default)]
+    context: String,
+    book: Option<i64>,
+    seq: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct TranslateView {
+    #[serde(flatten)]
+    result: Translation,
+    source: Lang,
+    target: Lang,
+    cached: bool,
+}
+
+const TRANSLATE_MAX_CHARS: usize = 2000;
+
+async fn translate_text(State(s): S, Json(body): Json<TranslateBody>) -> ApiResult<TranslateView> {
+    let gemini = s.gemini.as_ref().ok_or_else(|| ApiError::unprocessable("未配置翻译引擎（config.json 中的 gemini）"))?;
+    let text = body.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::unprocessable("没有要翻译的文字"));
+    }
+    if text.chars().count() > TRANSLATE_MAX_CHARS {
+        return Err(ApiError::unprocessable("选中的文字太长了"));
+    }
+    let context: String = body.context.chars().take(TRANSLATE_MAX_CHARS).collect();
+    let source = auris_core::clean::detect_lang(text).unwrap_or(Lang::Zh);
+    let target = translate::target_for(source);
+    let key = translate::cache_key(gemini.model(), text, &context, target);
+
+    if let Some(json) = s.store.lock().unwrap().translation(&key)? {
+        if let Ok(result) = serde_json::from_str::<Translation>(&json) {
+            return Ok(Json(TranslateView { result, source, target, cached: true }));
+        }
+    }
+    let result = gemini.translate(text, &context, source, target).await.map_err(|e| {
+        tracing::warn!("translate failed: {e:#}");
+        ApiError(StatusCode::BAD_GATEWAY, format!("翻译失败：{e:#}"))
+    })?;
+    s.store.lock().unwrap().save_translation(&key, body.book, body.seq, text, &serde_json::to_string(&result)?)?;
+    Ok(Json(TranslateView { result, source, target, cached: false }))
 }

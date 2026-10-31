@@ -63,6 +63,15 @@ export interface Clip {
   voice: string;
 }
 
+export interface Note {
+  id: number;
+  book: number;
+  seq: number;
+  quote: string;
+  note: string;
+  created_at: string;
+}
+
 export interface Voice {
   id: string;
   lang: Lang;
@@ -80,6 +89,23 @@ export interface SettingsView {
   settings: Settings;
   voices: Voice[];
   defaults: Record<Lang, string>;
+  /** A translation engine is configured. */
+  translate: boolean;
+}
+
+export interface TranslationWord {
+  term: string;
+  reading: string;
+  meaning: string;
+}
+
+export interface Translation {
+  translation: string;
+  notes: string;
+  words: TranslationWord[];
+  source: Lang;
+  target: Lang;
+  cached: boolean;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -112,4 +138,24 @@ export const api = {
   saveProgress: (id: number, seq: number) => put(`/books/${id}/progress`, { seq }),
   settings: () => request<SettingsView>("/settings"),
   saveSettings: (s: Settings) => put("/settings", s),
+  notes: (id: number) => request<Note[]>(`/books/${id}/notes`),
+  addNote: (id: number, n: { seq: number; quote: string; note: string }) =>
+    request<Note>(`/books/${id}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(n),
+    }),
+  updateNote: (noteId: number, note: string) =>
+    request<void>(`/notes/${noteId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note }),
+    }),
+  translate: (body: { text: string; context: string; book: number; seq: number }) =>
+    request<Translation>("/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteNote: (noteId: number) => request<void>(`/notes/${noteId}`, { method: "DELETE" }),
 };
