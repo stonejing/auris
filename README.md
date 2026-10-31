@@ -14,7 +14,7 @@ cargo run -p auris-server                # 或者只跑服务，浏览器打开 
 
 ## 配置
 
-密钥放在 `%APPDATA%\auris\config.json`（不在仓库里，不会被提交）：
+这些都可以在应用里的「设置」页（侧边栏底部）修改和测试连接；它们保存在 `%APPDATA%\auris\config.json`（不在仓库里，不会被提交）：
 
 ```json
 {

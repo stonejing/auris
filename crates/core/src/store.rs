@@ -222,6 +222,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every non-empty TTS text of a book, in reading order.
+    pub fn spoken_texts(&self, book: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT tts FROM segments WHERE book = ?1 AND tts <> '' ORDER BY seq")?;
+        let rows = stmt.query_map([book], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Rows in the translation cache.
+    pub fn translation_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM translations", [], |r| r.get(0))?)
+    }
+
     pub fn chapter(&self, book: i64, idx: i64) -> Result<Vec<Segment>> {
         self.segments_where("book = ?1 AND chapter = ?2 ORDER BY seq", params![book, idx])
     }

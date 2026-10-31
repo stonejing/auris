@@ -1,7 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { api, type Book, type Lang, type SettingsView } from "./api";
+import { api, type Book, type Lang } from "./api";
 import { Icon } from "./icons";
-import { SettingsPanel } from "./Settings";
 
 /** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `series:牛津通识读本`). */
 type Shelf = string;
@@ -116,21 +115,12 @@ function loadPrefs(): Prefs {
   }
 }
 
-export function Library({
-  onOpen,
-  settings,
-  onSettingsChange,
-}: {
-  onOpen: (id: number) => void;
-  settings: SettingsView | null;
-  onSettingsChange: (patch: Partial<SettingsView["settings"]>) => void;
-}) {
+export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => void; onOpenSettings: () => void }) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [prefs, setPrefs] = useState(loadPrefs);
   const [drawer, setDrawer] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     api.books().then(setBooks, (e: Error) => setError(e.message));
@@ -170,11 +160,6 @@ export function Library({
     return sortBooks(list, prefs.sort);
   }, [pool, query, prefs.shelf, prefs.sort]);
 
-  const openSettings = () => {
-    setSettingsOpen(true);
-    setDrawer(false);
-  };
-
   if (error) return <div className="center-note">无法读取书库：{error}</div>;
   if (!books) return <div className="center-note">正在读取书库…</div>;
 
@@ -189,7 +174,7 @@ export function Library({
           update({ shelf });
           setDrawer(false);
         }}
-        onSettings={openSettings}
+        onSettings={onOpenSettings}
       />
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
@@ -280,9 +265,6 @@ export function Library({
         </section>
       </div>
 
-      {settingsOpen && settings && (
-        <SettingsPanel settings={settings} onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
-      )}
     </div>
   );
 }
@@ -368,8 +350,8 @@ function Sidebar({
         </div>
       </div>
       <button className="side-item side-footer" onClick={onSettings}>
-        <Icon name="tune" />
-        <span className="side-label">声音与语速</span>
+        <Icon name="gear" />
+        <span className="side-label">设置</span>
       </button>
     </nav>
   );

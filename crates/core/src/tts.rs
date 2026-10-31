@@ -275,23 +275,40 @@ impl Tts {
 
     /// Whether the narrator service is up and has its voice.
     pub async fn narrator_ready(&self) -> Result<()> {
-        let voices: Vec<String> = serde_json::from_slice(
-            &self
-                .http
-                .get(format!("{}/voices", self.cosy.url.trim_end_matches('/')))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .context("CosyVoice service is not running")?
-                .error_for_status()?
-                .bytes()
-                .await?,
-        )?;
-        if !voices.contains(&self.cosy.voice) {
-            bail!("CosyVoice has no voice {:?} (it has {})", self.cosy.voice, voices.join(", "));
-        }
-        Ok(())
+        check_cosy(&self.http, &self.cosy).await.map(|_| ())
     }
+}
+
+/// The voices a CosyVoice service offers; fails if it is down or lacks the configured voice.
+pub async fn test_cosy(cfg: &CosyConfig) -> Result<Vec<String>> {
+    check_cosy(&reqwest::Client::new(), cfg).await
+}
+
+/// Synthesizes a short phrase to check an Azure key and region.
+pub async fn test_azure(cfg: &AzureConfig) -> Result<()> {
+    let audio = azure_synth(&reqwest::Client::new(), cfg, "测试", "zh-CN-XiaoxiaoNeural").await?;
+    if audio.is_empty() {
+        bail!("Azure Speech returned no audio");
+    }
+    Ok(())
+}
+
+async fn check_cosy(http: &reqwest::Client, cfg: &CosyConfig) -> Result<Vec<String>> {
+    let voices: Vec<String> = serde_json::from_slice(
+        &http
+            .get(format!("{}/voices", cfg.url.trim_end_matches('/')))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("CosyVoice service is not running")?
+            .error_for_status()?
+            .bytes()
+            .await?,
+    )?;
+    if !voices.contains(&cfg.voice) {
+        bail!("CosyVoice has no voice {:?} (it has {})", cfg.voice, voices.join(", "));
+    }
+    Ok(voices)
 }
 
 async fn cosy_synth(http: &reqwest::Client, cfg: &CosyConfig, text: &str, voice: &str) -> Result<Vec<u8>> {

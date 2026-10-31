@@ -128,6 +128,70 @@ export interface Translation {
   cached: boolean;
 }
 
+export interface Secret {
+  configured: boolean;
+  /** The key's last characters, e.g. "…KaUw". */
+  hint: string | null;
+}
+
+export interface DirStats {
+  files: number;
+  bytes: number;
+}
+
+/** `config.json` as saved, plus what the settings page shows about it. */
+export interface ConfigView {
+  library: string;
+  library_ok: boolean;
+  books: number;
+  importable: number;
+  calibre_dir: string | null;
+  gemini: Secret;
+  gemini_model: string;
+  azure: Secret;
+  azure_region: string;
+  cosy_url: string;
+  cosy_voice: string;
+  cosy_style: string;
+  lan: boolean;
+  port: number;
+  lan_urls: string[];
+  config_path: string;
+  data_dir: string;
+  cache_dir: string;
+  audio: DirStats;
+  converted: DirStats;
+  translations: number;
+  restart_needed: boolean;
+  version: string;
+}
+
+/** Fields to change; a key of `""` removes that service. */
+export interface ConfigPatch {
+  library?: string;
+  calibre_dir?: string;
+  gemini_key?: string;
+  gemini_model?: string;
+  azure_key?: string;
+  azure_region?: string;
+  cosy_url?: string;
+  cosy_voice?: string;
+  cosy_style?: string;
+  lan?: boolean;
+  port?: number;
+}
+
+export interface TestResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface Cleared {
+  files: number;
+  bytes: number;
+  kept: number;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, init);
   if (!res.ok) {
@@ -181,4 +245,21 @@ export const api = {
   startPregen: (id: number) => request<Pregen>(`/books/${id}/pregen`, { method: "PUT" }),
   stopPregen: (id: number) => request<Pregen>(`/books/${id}/pregen`, { method: "DELETE" }),
   deleteNote: (noteId: number) => request<void>(`/notes/${noteId}`, { method: "DELETE" }),
+  config: () => request<ConfigView>("/config"),
+  saveConfig: (patch: ConfigPatch) =>
+    request<ConfigView>("/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  testService: (what: "gemini" | "azure" | "cosyvoice") => request<TestResult>(`/config/test/${what}`, { method: "POST" }),
+  previewVoice: (voice: string, lang: Lang) =>
+    request<{ url: string }>("/tts/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice, lang }),
+    }),
+  clearAudio: () => request<Cleared>("/cache/audio", { method: "DELETE" }),
+  clearConverted: () => request<Cleared>("/cache/converted", { method: "DELETE" }),
+  rescanLibrary: () => request<void>("/library/rescan", { method: "POST" }),
 };

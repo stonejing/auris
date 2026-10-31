@@ -17,12 +17,13 @@ use auris_core::import;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
 mod pregen;
+mod settings;
 mod web;
 
 pub struct AppState {
@@ -30,7 +31,8 @@ pub struct AppState {
     lib: Library,
     store: Mutex<Store>,
     tts: Tts,
-    gemini: Option<Gemini>,
+    /// Replaced when translation settings are saved, so they apply without a restart.
+    gemini: std::sync::RwLock<Option<Arc<Gemini>>>,
     import_lock: tokio::sync::Mutex<()>,
     books: Mutex<Option<(Instant, Arc<Vec<Book>>)>>,
     narrator: Mutex<pregen::NarratorStatus>,
@@ -45,7 +47,7 @@ impl AppState {
         let lib = Library::open(&cfg.library)?;
         let store = Store::open(&cfg.data_dir.join("auris.db"))?;
         let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.azure.clone(), cfg.cosyvoice.clone())?;
-        let gemini = cfg.gemini.clone().map(Gemini::new);
+        let gemini = std::sync::RwLock::new(cfg.gemini.clone().map(|g| Arc::new(Gemini::new(g))));
         Ok(Arc::new(Self {
             cfg,
             lib,
@@ -121,6 +123,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/audio/{file}", get(audio))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/translate", post(translate_text))
+        .route("/config", get(settings::get_config).put(settings::put_config))
+        .route("/config/test/{what}", post(settings::test_service))
+        .route("/tts/preview", post(settings::preview_voice))
+        .route("/cache/audio", delete(settings::clear_audio))
+        .route("/cache/converted", delete(settings::clear_converted))
+        .route("/library/rescan", post(settings::rescan))
         .with_state(state);
     Router::new()
         .nest("/api", api)
@@ -393,7 +401,7 @@ struct SettingsView {
 async fn get_settings(State(s): S) -> ApiResult<SettingsView> {
     let settings = s.store.lock().unwrap().settings()?;
     let defaults = [Lang::Zh, Lang::En, Lang::Ja].into_iter().map(|l| (l, s.tts.default_voice(l))).collect();
-    Ok(Json(SettingsView { settings, voices: s.tts.voices(), defaults, translate: s.gemini.is_some() }))
+    Ok(Json(SettingsView { settings, voices: s.tts.voices(), defaults, translate: s.gemini.read().unwrap().is_some() }))
 }
 
 async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<StatusCode, ApiError> {
@@ -471,7 +479,7 @@ struct TranslateView {
 const TRANSLATE_MAX_CHARS: usize = 2000;
 
 async fn translate_text(State(s): S, Json(body): Json<TranslateBody>) -> ApiResult<TranslateView> {
-    let gemini = s.gemini.as_ref().ok_or_else(|| ApiError::unprocessable("未配置翻译引擎（config.json 中的 gemini）"))?;
+    let gemini = s.gemini.read().unwrap().clone().ok_or_else(|| ApiError::unprocessable("未配置翻译引擎（在设置里填写 Gemini API Key）"))?;
     let text = body.text.trim();
     if text.is_empty() {
         return Err(ApiError::unprocessable("没有要翻译的文字"));

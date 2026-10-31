@@ -5,12 +5,17 @@ import { Engine } from "./engine";
 import { Library } from "./Library";
 import { MiniPlayer } from "./MiniPlayer";
 import { Player } from "./Player";
+import { SettingsPage } from "./SettingsPage";
 import "./styles.css";
 
-/** `#/` is the library, `#/book/<id>` the player. */
+/** `#/` is the library, `#/book/<id>` the player, `#/settings` the settings page. */
 function parseRoute(): number | null {
   const m = /^#\/book\/(\d+)/.exec(window.location.hash);
   return m ? Number(m[1]) : null;
+}
+
+function isSettingsRoute(): boolean {
+  return window.location.hash.startsWith("#/settings");
 }
 
 /** The book being listened to. It outlives the player page, so audio keeps going anywhere in the app. */
@@ -21,6 +26,7 @@ export interface Session {
 
 function App() {
   const [bookId, setBookId] = useState(parseRoute);
+  const [onSettings, setOnSettings] = useState(isSettingsRoute);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -28,7 +34,10 @@ function App() {
   const loading = useRef<number | null>(null);
 
   useEffect(() => {
-    const onHash = () => setBookId(parseRoute());
+    const onHash = () => {
+      setBookId(parseRoute());
+      setOnSettings(isSettingsRoute());
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -87,8 +96,17 @@ function App() {
   }, []);
 
   let view;
-  if (bookId === null) {
-    view = <Library onOpen={goBook} settings={settings} onSettingsChange={changeSettings} />;
+  if (onSettings) {
+    view = (
+      <SettingsPage
+        settings={settings}
+        onSettingsChange={changeSettings}
+        onBack={goLibrary}
+        onBeforePreview={() => sessionRef.current?.engine.pause()}
+      />
+    );
+  } else if (bookId === null) {
+    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} />;
   } else if (session?.book.id === bookId && settings) {
     view = (
       <Player
