@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { api, type BookDetail, type ChapterView, type Lang, type SettingsView } from "./api";
-import { Engine } from "./engine";
+import { api, type BookDetail, type ChapterView, type SettingsView } from "./api";
+import { Engine, type Sleep } from "./engine";
 import { Cover } from "./Library";
 import { Icon } from "./icons";
+import { SettingsPanel } from "./Settings";
 
 export function Player({ bookId, onBack }: { bookId: number; onBack: () => void }) {
   const [book, setBook] = useState<BookDetail | null>(null);
@@ -253,6 +254,7 @@ function PlayerView({
             </button>
           </div>
           <div className="rate">
+            <SleepButton sleep={state.sleep} chapter={chIdx} onChange={(s) => engine.setSleep(s)} />
             <button className="icon-btn small" onClick={() => changeRate(-0.1)} aria-label="减速">
               −
             </button>
@@ -267,57 +269,63 @@ function PlayerView({
   );
 }
 
-const LANG_LABEL: Record<Lang, string> = { zh: "中文", en: "English", ja: "日本語" };
+const SLEEP_MINUTES = [15, 30, 60];
 
-function SettingsPanel({
-  settings,
-  onChange,
-  onClose,
-}: {
-  settings: SettingsView;
-  onChange: (patch: Partial<SettingsView["settings"]>) => void;
-  onClose: () => void;
-}) {
-  const key = (l: Lang) => `voice_${l}` as const;
+function SleepButton({ sleep, chapter, onChange }: { sleep: Sleep; chapter: number; onChange: (s: Sleep) => void }) {
+  const [open, setOpen] = useState(false);
+  const [, tick] = useState(0);
+
+  // Re-render every second while a countdown is shown.
+  useEffect(() => {
+    if (sleep?.kind !== "time") return;
+    const id = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [sleep]);
+
+  let label = "";
+  if (sleep?.kind === "time") {
+    const left = Math.max(0, Math.ceil((sleep.until - Date.now()) / 1000));
+    label = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  } else if (sleep?.kind === "chapter") {
+    label = "本章";
+  }
+
+  const choose = (s: Sleep) => {
+    onChange(s);
+    setOpen(false);
+  };
+
   return (
-    <div className="panel" role="dialog" aria-label="声音与语速">
-      <div className="panel-head">
-        <strong>声音与语速</strong>
-        <button className="icon-btn" onClick={onClose} aria-label="关闭">
-          <Icon name="close" />
-        </button>
-      </div>
-      {(["zh", "en", "ja"] as Lang[]).map((l) => {
-        const voices = settings.voices.filter((v) => v.lang === l);
-        if (voices.length === 0) return null;
-        return (
-          <label key={l} className="field">
-            <span>{LANG_LABEL[l]}</span>
-            <select
-              value={settings.settings[key(l)] ?? settings.defaults[l]}
-              onChange={(e) => onChange({ [key(l)]: e.target.value })}
-            >
-              {voices.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        );
-      })}
-      <label className="field">
-        <span>语速 {settings.settings.rate.toFixed(1)}×</span>
-        <input
-          type="range"
-          min={0.5}
-          max={3}
-          step={0.1}
-          value={settings.settings.rate}
-          onChange={(e) => onChange({ rate: Number(e.target.value) })}
-        />
-      </label>
-      <p className="muted small">每句话按其语言自动选择声音。配置 Azure 密钥后可使用更自然的神经语音。</p>
+    <div className="sleep">
+      <button
+        className={sleep ? "icon-btn sleep-btn on" : "icon-btn sleep-btn"}
+        onClick={() => setOpen(!open)}
+        title="定时停止"
+        aria-label="定时停止"
+        aria-expanded={open}
+      >
+        <Icon name="moon" />
+        {label && <span className="sleep-label">{label}</span>}
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          <button role="menuitem" className={sleep ? "" : "on"} onClick={() => choose(null)}>
+            不定时
+          </button>
+          {SLEEP_MINUTES.map((m) => (
+            <button key={m} role="menuitem" onClick={() => choose({ kind: "time", until: Date.now() + m * 60_000 })}>
+              {m} 分钟后
+            </button>
+          ))}
+          <button
+            role="menuitem"
+            className={sleep?.kind === "chapter" ? "on" : ""}
+            onClick={() => choose({ kind: "chapter", chapter })}
+          >
+            播完本章
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,8 @@
 import { api, type ChapterInfo, type ChapterView, type Outline } from "./api";
 
+/** Stop after a deadline, or when playback leaves the given chapter. */
+export type Sleep = null | { kind: "time"; until: number } | { kind: "chapter"; chapter: number };
+
 export interface PlayerState {
   seq: number;
   playing: boolean;
@@ -7,6 +10,7 @@ export interface PlayerState {
   loading: boolean;
   error: string | null;
   rate: number;
+  sleep: Sleep;
 }
 
 const PREFETCH = 4;
@@ -32,9 +36,9 @@ export class Engine {
     startSeq: number,
     rate: number,
   ) {
-    this.state = { seq: startSeq, playing: false, loading: false, error: null, rate };
+    this.state = { seq: startSeq, playing: false, loading: false, error: null, rate, sleep: null };
     this.audio.preload = "auto";
-    this.audio.addEventListener("ended", () => void this.advance(1));
+    this.audio.addEventListener("ended", () => void this.onEnded());
     this.audio.addEventListener("error", () => {
       if (this.state.playing) this.set({ error: "音频播放失败", loading: false });
     });
@@ -171,6 +175,28 @@ export class Engine {
     const target = (await this.findSpeakable(seq, 1)) ?? seq;
     this.set({ seq: target, error: null });
     this.saveProgress(target);
+  }
+
+  setSleep(sleep: Sleep) {
+    this.set({ sleep });
+  }
+
+  /** The sleep timer only takes effect between sentences, so a sentence is never cut off. */
+  private async onEnded() {
+    const sleep = this.state.sleep;
+    if (sleep?.kind === "time" && Date.now() >= sleep.until) {
+      this.set({ sleep: null });
+      return this.pause();
+    }
+    const next = await this.findSpeakable(this.state.seq + 1, 1);
+    if (next === null) return this.set({ playing: false });
+    if (sleep?.kind === "chapter" && this.chapterIndexOf(next) !== sleep.chapter) {
+      this.pause();
+      this.set({ sleep: null, seq: next });
+      this.saveProgress(next);
+      return;
+    }
+    return this.play(next);
   }
 
   async advance(dir: 1 | -1) {
