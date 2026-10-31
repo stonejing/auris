@@ -1,14 +1,18 @@
-import type { Lang, SettingsView } from "./api";
+import { useEffect, useState } from "react";
+import { api, type Lang, type Pregen, type SettingsView } from "./api";
 import { Icon } from "./icons";
 
 const LANG_LABEL: Record<Lang, string> = { zh: "中文", en: "English", ja: "日本語" };
 
 export function SettingsPanel({
   settings,
+  bookId,
   onChange,
   onClose,
 }: {
   settings: SettingsView;
+  /** The open book, for its whole-book narration. */
+  bookId?: number;
   onChange: (patch: Partial<SettingsView["settings"]>) => void;
   onClose: () => void;
 }) {
@@ -51,7 +55,86 @@ export function SettingsPanel({
           onChange={(e) => onChange({ rate: Number(e.target.value) })}
         />
       </label>
-      <p className="muted small">每句话按其语言自动选择声音。配置 Azure 密钥后可使用更自然的神经语音。</p>
+      <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，连不上时自动改用 Windows 自带语音。</p>
+      <label className="check">
+        <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
+        <span>优先播放精品朗读（本地 CosyVoice 预生成的音频）</span>
+      </label>
+      {bookId !== undefined && <Narration bookId={bookId} />}
+    </div>
+  );
+}
+
+function duration(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.round((secs % 3600) / 60);
+  return h > 0 ? `约 ${h} 小时 ${m} 分` : `约 ${Math.max(m, 1)} 分钟`;
+}
+
+/** Queue state and progress of this book's narration; polls while open. */
+function Narration({ bookId }: { bookId: number }) {
+  const [state, setState] = useState<Pregen | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => api.pregen(bookId).then((p) => alive && setState(p), (e: Error) => alive && setError(e.message));
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [bookId]);
+
+  const toggle = async () => {
+    if (!state) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setState(await (state.queued ? api.stopPregen(bookId) : api.startPregen(bookId)));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!state) return error ? <p className="err small">{error}</p> : null;
+  const pct = state.total > 0 ? (state.done / state.total) * 100 : 0;
+  const complete = state.total > 0 && state.done >= state.total;
+  let status: string;
+  if (complete) status = "整本已生成";
+  else if (!state.queued) status = state.done > 0 ? "已暂停" : "未生成";
+  else if (state.online === false) status = "CosyVoice 服务未运行，启动后自动继续";
+  else if (state.done_at) status = `已完成，${state.total - state.done} 句未能生成（用快速语音）`;
+  else if (state.active) status = state.eta_secs != null ? `生成中，剩余${duration(state.eta_secs)}` : "生成中";
+  else status = "排队中";
+
+  return (
+    <div className="narration">
+      <div className="narration-head">
+        <strong>精品朗读</strong>
+        <span className="muted small">{state.voice.replace(/^cosy:/, "")}</span>
+      </div>
+      <div className="progress" title={`${state.done} / ${state.total} 句`}>
+        <div style={{ width: `${pct}%` }} />
+      </div>
+      <div className="narration-row">
+        <span className="small">
+          {state.total > 0 ? `${state.done} / ${state.total} 句 · ` : ""}
+          {status}
+        </span>
+        {!complete && (
+          <button className="btn-text" disabled={busy} onClick={() => void toggle()}>
+            {state.queued ? "暂停" : state.done > 0 ? "继续生成" : "整本预生成"}
+          </button>
+        )}
+      </div>
+      {state.online === false && state.error && <p className="muted small">{state.error}</p>}
+      {error && <p className="err small">{error}</p>}
+      <p className="muted small">在后台用本地显卡逐句生成，从当前位置往后开始；已生成的句子播放时自动替换为精品朗读。</p>
     </div>
   );
 }

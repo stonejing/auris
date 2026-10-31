@@ -1192,3 +1192,38 @@ select:focus-visible {
     flex-basis: 100%;
   }
 }
+
+/* ---------- narration ---------- */
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.check input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.narration {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.narration-head,
+.narration-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.narration .progress {
+  border-radius: 2px;
+  overflow: hidden;
+}

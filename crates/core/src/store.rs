@@ -63,17 +63,29 @@ pub struct Note {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Settings {
     pub voice_zh: Option<String>,
     pub voice_en: Option<String>,
     pub voice_ja: Option<String>,
     pub rate: f64,
+    /// Play the narrator's pre-generated audio where there is some.
+    pub narrated: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { voice_zh: None, voice_en: None, voice_ja: None, rate: 1.0 }
+        Self { voice_zh: None, voice_en: None, voice_ja: None, rate: 1.0, narrated: true }
     }
+}
+
+/// A book queued for the narrator. `done_at` is set once every sentence was
+/// narrated (and cleared again if a re-import brings new text).
+#[derive(Debug, Clone, Serialize)]
+pub struct Pregen {
+    pub book: i64,
+    pub added_at: String,
+    pub done_at: Option<String>,
 }
 
 const SCHEMA: &str = "
@@ -98,6 +110,8 @@ CREATE INDEX IF NOT EXISTS notes_book ON notes(book, seq);
 CREATE TABLE IF NOT EXISTS translations(
   key TEXT PRIMARY KEY, book INTEGER, seq INTEGER, text TEXT NOT NULL,
   result TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pregen(
+  book INTEGER PRIMARY KEY, added_at TEXT NOT NULL, done_at TEXT);
 ";
 
 fn now() -> String {
@@ -216,6 +230,39 @@ impl Store {
         Ok(self.segments_where("book = ?1 AND seq = ?2", params![book, seq])?.into_iter().next())
     }
 
+    /// The sentences that have something to say, as `(seq, tts text)`.
+    pub fn speakable(&self, book: i64) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT seq, tts FROM segments WHERE book = ?1 AND tts <> '' ORDER BY seq")?;
+        let rows = stmt.query_map([book], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queued books, oldest first.
+    pub fn pregen_queue(&self) -> Result<Vec<Pregen>> {
+        let mut stmt = self.conn.prepare_cached("SELECT book, added_at, done_at FROM pregen ORDER BY added_at, book")?;
+        let rows = stmt.query_map([], |r| Ok(Pregen { book: r.get(0)?, added_at: r.get(1)?, done_at: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pregen(&self, book: i64) -> Result<Option<Pregen>> {
+        Ok(self.pregen_queue()?.into_iter().find(|p| p.book == book))
+    }
+
+    pub fn add_pregen(&self, book: i64) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO pregen VALUES (?1, ?2, NULL)", params![book, now()])?;
+        Ok(())
+    }
+
+    pub fn remove_pregen(&self, book: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM pregen WHERE book = ?1", [book])? > 0)
+    }
+
+    pub fn set_pregen_done(&self, book: i64, done: bool) -> Result<()> {
+        let at = done.then(now);
+        self.conn.execute("UPDATE pregen SET done_at = ?2 WHERE book = ?1", params![book, at])?;
+        Ok(())
+    }
+
     pub fn progress(&self, book: i64) -> Result<Option<Progress>> {
         Ok(self.all_progress(Some(book))?.into_iter().next())
     }
@@ -329,6 +376,14 @@ mod tests {
         assert_eq!(store.notes(7).unwrap()[0].note, "改过");
         assert!(store.delete_note(n.id).unwrap());
         assert!(store.notes(7).unwrap().is_empty());
+        assert_eq!(store.speakable(7).unwrap().len(), 2);
+        store.add_pregen(7).unwrap();
+        store.add_pregen(7).unwrap();
+        assert_eq!(store.pregen_queue().unwrap().len(), 1);
+        store.set_pregen_done(7, true).unwrap();
+        assert!(store.pregen(7).unwrap().unwrap().done_at.is_some());
+        assert!(store.remove_pregen(7).unwrap());
+        assert!(store.pregen(7).unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

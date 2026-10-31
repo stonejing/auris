@@ -22,6 +22,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
+mod pregen;
 mod web;
 
 pub struct AppState {
@@ -32,6 +33,9 @@ pub struct AppState {
     gemini: Option<Gemini>,
     import_lock: tokio::sync::Mutex<()>,
     books: Mutex<Option<(Instant, Arc<Vec<Book>>)>>,
+    narrator: Mutex<pregen::NarratorStatus>,
+    /// Nudges the narrator when the queue changes.
+    pregen_wake: tokio::sync::Notify,
 }
 
 type S = State<Arc<AppState>>;
@@ -40,7 +44,7 @@ impl AppState {
     pub fn new(cfg: Config) -> anyhow::Result<Arc<Self>> {
         let lib = Library::open(&cfg.library)?;
         let store = Store::open(&cfg.data_dir.join("auris.db"))?;
-        let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.azure.clone())?;
+        let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.azure.clone(), cfg.cosyvoice.clone())?;
         let gemini = cfg.gemini.clone().map(Gemini::new);
         Ok(Arc::new(Self {
             cfg,
@@ -50,6 +54,8 @@ impl AppState {
             gemini,
             import_lock: tokio::sync::Mutex::new(()),
             books: Mutex::new(None),
+            narrator: Mutex::default(),
+            pregen_wake: tokio::sync::Notify::new(),
         }))
     }
 
@@ -67,6 +73,27 @@ impl AppState {
 
     fn book(&self, id: i64) -> Result<Book, ApiError> {
         self.books()?.iter().find(|b| b.id == id).cloned().ok_or_else(|| ApiError::not_found("book not found"))
+    }
+
+    /// Imports the book on first use (or when the file or cleaner changed).
+    async fn ensure_imported(self: &Arc<Self>, id: i64) -> Result<(), ApiError> {
+        let book = self.book(id)?;
+        if !import::can_import(&book) {
+            return Err(ApiError::unprocessable(format!("暂不支持该格式（{}）", book.formats.join(", "))));
+        }
+        let _guard = self.import_lock.lock().await;
+        let st = self.clone();
+        let started = Instant::now();
+        let did = tokio::task::spawn_blocking(move || {
+            let mut store = st.store.lock().unwrap();
+            import::ensure(&mut store, &st.lib, &st.cfg, &book)
+        })
+        .await?
+        .map_err(ApiError::unprocessable)?;
+        if did {
+            tracing::info!("imported book {id} in {:?}", started.elapsed());
+        }
+        Ok(())
     }
 
     fn voice_for(&self, lang: Lang, settings: &Settings) -> String {
@@ -89,6 +116,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/books/{id}/tts/{seq}", get(tts_clip))
         .route("/books/{id}/progress", get(get_progress).put(put_progress))
         .route("/books/{id}/notes", get(list_notes).post(add_note))
+        .route("/books/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
         .route("/audio/{file}", get(audio))
         .route("/settings", get(get_settings).put(put_settings))
@@ -102,6 +130,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// Binds and serves until the process exits.
 pub async fn serve(state: Arc<AppState>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    tokio::spawn(pregen::run(state.clone()));
     axum::serve(listener, router(state)).await.context("server stopped")
 }
 
@@ -180,26 +209,8 @@ struct Outline {
     total: i64,
 }
 
-/// Imports the book on first open (or when the file or cleaner changed).
 async fn outline(State(s): S, Path(id): Path<i64>) -> ApiResult<Outline> {
-    let book = s.book(id)?;
-    if !import::can_import(&book) {
-        return Err(ApiError::unprocessable(format!("暂不支持该格式（{}）", book.formats.join(", "))));
-    }
-    {
-        let _guard = s.import_lock.lock().await;
-        let st = s.clone();
-        let started = Instant::now();
-        let did = tokio::task::spawn_blocking(move || {
-            let mut store = st.store.lock().unwrap();
-            import::ensure(&mut store, &st.lib, &st.cfg, &book)
-        })
-        .await?
-        .map_err(ApiError::unprocessable)?;
-        if did {
-            tracing::info!("imported book {id} in {:?}", started.elapsed());
-        }
-    }
+    s.ensure_imported(id).await?;
     let chapters = s.store.lock().unwrap().outline(id)?;
     let total = chapters.last().map(|c| c.first_seq + c.count).unwrap_or(0);
     Ok(Json(Outline { chapters, total }))
@@ -254,6 +265,8 @@ struct ClipView {
     seq: i64,
     url: String,
     voice: String,
+    /// The narrator's pre-generated audio rather than the fast voice.
+    narrated: bool,
 }
 
 async fn tts_clip(State(s): S, Path((id, seq)): Path<(i64, i64)>) -> ApiResult<ClipView> {
@@ -265,9 +278,15 @@ async fn tts_clip(State(s): S, Path((id, seq)): Path<(i64, i64)>) -> ApiResult<C
     if seg.tts.is_empty() {
         return Err(ApiError::unprocessable("nothing to speak"));
     }
-    let voice = s.voice_for(seg.lang, &settings);
-    let clip = s.tts.clip(&seg.tts, &voice).await?;
-    Ok(Json(ClipView { seq, url: format!("/api/audio/{}.{}", clip.key, clip.ext), voice }))
+    let url = |c: &auris_core::tts::Clip| format!("/api/audio/{}.{}", c.key, c.ext);
+    if settings.narrated {
+        let narrator = s.tts.narrator();
+        if let Some(clip) = s.tts.cached(&seg.tts, &narrator) {
+            return Ok(Json(ClipView { seq, url: url(&clip), voice: narrator, narrated: true }));
+        }
+    }
+    let (clip, voice) = s.tts.clip_or_fallback(&seg.tts, &s.voice_for(seg.lang, &settings), seg.lang).await?;
+    Ok(Json(ClipView { seq, url: url(&clip), voice, narrated: false }))
 }
 
 async fn audio(State(s): S, Path(file): Path<String>) -> Result<Response, ApiError> {
@@ -290,6 +309,76 @@ struct ProgressBody {
 async fn put_progress(State(s): S, Path(id): Path<i64>, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
     s.store.lock().unwrap().set_progress(id, body.seq)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct PregenView {
+    /// In the narrator's queue.
+    queued: bool,
+    done_at: Option<String>,
+    /// Sentences narrated so far, of `total`.
+    done: usize,
+    total: usize,
+    /// This book is the one being narrated right now.
+    active: bool,
+    online: Option<bool>,
+    error: Option<String>,
+    /// Rough time left for this book at the current pace.
+    eta_secs: Option<f64>,
+    voice: String,
+    style: String,
+}
+
+async fn pregen_view(s: &Arc<AppState>, id: i64) -> Result<PregenView, ApiError> {
+    let st = s.clone();
+    let (entry, done, total) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (entry, sentences) = {
+            let store = st.store.lock().unwrap();
+            (store.pregen(id)?, store.speakable(id)?)
+        };
+        let voice = st.tts.narrator();
+        let done = sentences.iter().filter(|(_, t)| st.tts.cached(t, &voice).is_some()).count();
+        Ok((entry, done, sentences.len()))
+    })
+    .await??;
+    let status = s.narrator.lock().unwrap().clone();
+    let eta_secs = status.secs_per_sentence.filter(|_| entry.is_some()).map(|per| per * (total - done) as f64);
+    Ok(PregenView {
+        queued: entry.is_some(),
+        done_at: entry.and_then(|e| e.done_at),
+        done,
+        total,
+        active: status.book == Some(id),
+        online: status.online,
+        error: status.error,
+        eta_secs,
+        voice: s.tts.narrator(),
+        style: s.tts.narrator_style().to_string(),
+    })
+}
+
+async fn get_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
+    Ok(Json(pregen_view(&s, id).await?))
+}
+
+/// Queues the whole book for the narrator (importing it first if need be).
+async fn put_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
+    s.ensure_imported(id).await?;
+    {
+        let store = s.store.lock().unwrap();
+        store.add_pregen(id)?;
+        // Asking again re-checks a finished book, e.g. after the text changed.
+        store.set_pregen_done(id, false)?;
+    }
+    s.pregen_wake.notify_one();
+    Ok(Json(pregen_view(&s, id).await?))
+}
+
+/// Stops narrating the book; what was generated stays in the cache.
+async fn delete_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
+    s.store.lock().unwrap().remove_pregen(id)?;
+    s.pregen_wake.notify_one();
+    Ok(Json(pregen_view(&s, id).await?))
 }
 
 #[derive(Serialize)]

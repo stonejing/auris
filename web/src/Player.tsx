@@ -399,7 +399,9 @@ export function Player({
         </button>
       )}
 
-      {panel && <SettingsPanel settings={settings} onChange={onSettingsChange} onClose={() => setPanel(false)} />}
+      {panel && (
+        <SettingsPanel settings={settings} bookId={book.id} onChange={onSettingsChange} onClose={() => setPanel(false)} />
+      )}
 
       <footer className="controls">
         <div className="progress" title={`${Math.round(pct)}%`}>

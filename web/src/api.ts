@@ -61,6 +61,24 @@ export interface Clip {
   seq: number;
   url: string;
   voice: string;
+  /** The narrator's pre-generated audio rather than the fast voice. */
+  narrated: boolean;
+}
+
+/** Whole-book narration by the local CosyVoice service. */
+export interface Pregen {
+  queued: boolean;
+  done_at: string | null;
+  done: number;
+  total: number;
+  /** This book is being narrated right now. */
+  active: boolean;
+  /** null until the service was first checked. */
+  online: boolean | null;
+  error: string | null;
+  eta_secs: number | null;
+  voice: string;
+  style: string;
 }
 
 export interface Note {
@@ -83,6 +101,8 @@ export interface Settings {
   voice_en: string | null;
   voice_ja: string | null;
   rate: number;
+  /** Play the narrator's pre-generated audio where there is some. */
+  narrated: boolean;
 }
 
 export interface SettingsView {
@@ -157,5 +177,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  pregen: (id: number) => request<Pregen>(`/books/${id}/pregen`),
+  startPregen: (id: number) => request<Pregen>(`/books/${id}/pregen`, { method: "PUT" }),
+  stopPregen: (id: number) => request<Pregen>(`/books/${id}/pregen`, { method: "DELETE" }),
   deleteNote: (noteId: number) => request<void>(`/notes/${noteId}`, { method: "DELETE" }),
 };

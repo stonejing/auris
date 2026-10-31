@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::translate::GeminiConfig;
-use crate::tts::AzureConfig;
+use crate::tts::{AzureConfig, CosyConfig};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -21,6 +21,8 @@ pub struct Config {
     pub port: u16,
     pub azure: Option<AzureConfig>,
     pub gemini: Option<GeminiConfig>,
+    /// The local CosyVoice service that narrates books in the background.
+    pub cosyvoice: CosyConfig,
 }
 
 /// `%APPDATA%uris\config.json`. Secrets live here, never in the repository.
@@ -30,6 +32,8 @@ struct FileConfig {
     calibre_dir: Option<PathBuf>,
     azure: Option<AzureConfig>,
     gemini: Option<GeminiConfig>,
+    #[serde(default)]
+    cosyvoice: CosyConfig,
 }
 
 impl FileConfig {
@@ -48,7 +52,7 @@ pub const DEFAULT_PORT: u16 = 7341;
 impl Config {
     /// Reads `config.json`, then applies environment overrides: `AURIS_LIBRARY`,
     /// `AURIS_CALIBRE_DIR`, `AURIS_BIND`, `AURIS_PORT`, `AURIS_AZURE_KEY` +
-    /// `AURIS_AZURE_REGION`, `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`.
+    /// `AURIS_AZURE_REGION`, `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`, `AURIS_COSYVOICE_URL`.
     pub fn from_env() -> Result<Self> {
         let data_dir = dirs::config_dir().context("no %APPDATA%")?.join("auris");
         let cache_dir = dirs::cache_dir().context("no %LOCALAPPDATA%")?.join("auris");
@@ -63,7 +67,11 @@ impl Config {
         let port = std::env::var("AURIS_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_PORT);
         let azure = AzureConfig::from_env().or(file.azure);
         let gemini = GeminiConfig::from_env().or(file.gemini);
-        Ok(Self { library, data_dir, cache_dir, calibre_dir, bind, port, azure, gemini })
+        let mut cosyvoice = file.cosyvoice;
+        if let Ok(url) = std::env::var("AURIS_COSYVOICE_URL") {
+            cosyvoice.url = url;
+        }
+        Ok(Self { library, data_dir, cache_dir, calibre_dir, bind, port, azure, gemini, cosyvoice })
     }
 }
 

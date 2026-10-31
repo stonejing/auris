@@ -1,19 +1,24 @@
 //! Text-to-speech providers and the on-disk audio cache.
 //!
-//! Providers:
-//! - `win`: the speech voices built into Windows (offline, no setup).
-//! - `azure`: Azure AI Speech neural voices via the official REST API; needs
-//!   `AURIS_AZURE_KEY` and `AURIS_AZURE_REGION`.
+//! Two tracks:
+//! - **Fast** voices answer while you listen: `edge` (the neural voices behind
+//!   Edge's Read Aloud; free, online, unofficial), `azure` (the same voices via
+//!   the official API; needs a key) and `win` (the voices built into Windows;
+//!   offline, robotic, the last resort).
+//! - The **narrator** is a local CosyVoice service (see `burrow/tts`): far more
+//!   natural but slower than real time on older GPUs, so whole books are
+//!   generated ahead in the background and played from the cache once there.
 //!
-//! Voice ids are `<provider>:<name>`, e.g. `win:Microsoft Huihui` or
-//! `azure:zh-CN-XiaoxiaoNeural`.
+//! Voice ids are `<provider>:<name>`, e.g. `edge:zh-CN-XiaoxiaoNeural`,
+//! `win:Microsoft Huihui` or `cosy:default`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 
@@ -53,6 +58,27 @@ impl AzureConfig {
     }
 }
 
+/// The local CosyVoice service that narrates books ahead of time.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CosyConfig {
+    pub url: String,
+    /// A voice the service knows (`GET /voices`): a short clip in its `voices` folder.
+    pub voice: String,
+    /// A spoken instruction for the delivery; empty for the clip's own manner.
+    pub style: String,
+}
+
+impl Default for CosyConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:9233".into(),
+            voice: "default".into(),
+            style: "请用平稳、自然、娓娓道来的有声书朗读语气来念".into(),
+        }
+    }
+}
+
 /// Azure neural voices worth offering (all support Chinese/English mixing well;
 /// the Multilingual ones switch language mid-sentence).
 const AZURE_VOICES: &[(&str, Lang, &str)] = &[
@@ -69,22 +95,38 @@ const AZURE_VOICES: &[(&str, Lang, &str)] = &[
     ("ja-JP-KeitaNeural", Lang::Ja, "圭太（男）"),
 ];
 
+/// Edge Read Aloud voices (the non-Multilingual subset of the Azure ones).
+const EDGE_VOICES: &[(&str, Lang, &str)] = &[
+    ("zh-CN-XiaoxiaoNeural", Lang::Zh, "晓晓（女，温暖）"),
+    ("zh-CN-YunxiNeural", Lang::Zh, "云希（男，活泼）"),
+    ("zh-CN-YunjianNeural", Lang::Zh, "云健（男，沉稳）"),
+    ("zh-CN-XiaoyiNeural", Lang::Zh, "晓伊（女，轻快）"),
+    ("en-US-AvaNeural", Lang::En, "Ava (US, female)"),
+    ("en-US-AndrewNeural", Lang::En, "Andrew (US, male)"),
+    ("en-US-EmmaNeural", Lang::En, "Emma (US, female)"),
+    ("en-GB-SoniaNeural", Lang::En, "Sonia (UK, female)"),
+    ("ja-JP-NanamiNeural", Lang::Ja, "七海（女）"),
+    ("ja-JP-KeitaNeural", Lang::Ja, "圭太（男）"),
+];
+
 /// Synthesizes into a content-addressed cache; concurrent requests for the
 /// same clip are coalesced.
 pub struct Tts {
     dir: PathBuf,
     azure: Option<AzureConfig>,
+    cosy: CosyConfig,
     http: reqwest::Client,
     permits: Semaphore,
     inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Tts {
-    pub fn new(cache_dir: PathBuf, azure: Option<AzureConfig>) -> Result<Self> {
+    pub fn new(cache_dir: PathBuf, azure: Option<AzureConfig>, cosy: CosyConfig) -> Result<Self> {
         std::fs::create_dir_all(&cache_dir)?;
         Ok(Self {
             dir: cache_dir,
             azure,
+            cosy,
             http: reqwest::Client::new(),
             permits: Semaphore::new(3),
             inflight: Mutex::default(),
@@ -100,6 +142,11 @@ impl Tts {
                 name: format!("Azure · {name}"),
             }));
         }
+        out.extend(EDGE_VOICES.iter().map(|(id, lang, name)| Voice {
+            id: format!("edge:{id}"),
+            lang: *lang,
+            name: format!("Edge · {name}"),
+        }));
         out.extend(windows_voices());
         out
     }
@@ -113,6 +160,16 @@ impl Tts {
             };
             return format!("azure:{id}");
         }
+        let id = match lang {
+            Lang::Zh => "zh-CN-XiaoxiaoNeural",
+            Lang::En => "en-US-AvaNeural",
+            Lang::Ja => "ja-JP-NanamiNeural",
+        };
+        format!("edge:{id}")
+    }
+
+    /// The offline voice to fall back on when an online one fails.
+    fn windows_default(lang: Lang) -> Option<String> {
         let preferred = match lang {
             Lang::Zh => "Microsoft Huihui",
             Lang::En => "Microsoft Zira",
@@ -124,11 +181,24 @@ impl Tts {
             .find(|v| v.id == format!("win:{preferred}"))
             .or_else(|| voices.iter().find(|v| v.lang == lang))
             .map(|v| v.id.clone())
-            .unwrap_or_else(|| format!("win:{preferred}"))
     }
 
-    pub fn key(text: &str, voice: &str) -> String {
-        let digest = Sha256::digest(format!("{voice}|{text}"));
+    /// The narrator's voice id.
+    pub fn narrator(&self) -> String {
+        format!("cosy:{}", self.cosy.voice)
+    }
+
+    pub fn narrator_style(&self) -> &str {
+        &self.cosy.style
+    }
+
+    pub fn key(&self, text: &str, voice: &str) -> String {
+        // The narrator's delivery instruction changes the audio as much as the voice does.
+        let digest = if voice.starts_with("cosy:") && !self.cosy.style.is_empty() {
+            Sha256::digest(format!("{voice}|{}|{text}", self.cosy.style))
+        } else {
+            Sha256::digest(format!("{voice}|{text}"))
+        };
         hex::encode(&digest[..16])
     }
 
@@ -142,8 +212,17 @@ impl Tts {
         p.is_file().then_some(p)
     }
 
+    /// The clip if it has been synthesized already.
+    pub fn cached(&self, text: &str, voice: &str) -> Option<Clip> {
+        let key = self.key(text, voice);
+        ["mp3", "wav"]
+            .into_iter()
+            .find(|ext| self.dir.join(format!("{key}.{ext}")).is_file())
+            .map(|ext| Clip { key, ext })
+    }
+
     pub async fn clip(&self, text: &str, voice: &str) -> Result<Clip> {
-        let key = Self::key(text, voice);
+        let key = self.key(text, voice);
         let lock = self.inflight.lock().await.entry(key.clone()).or_default().clone();
         let guard = lock.lock().await;
         let result = self.clip_locked(&key, text, voice).await;
@@ -152,15 +231,34 @@ impl Tts {
         result
     }
 
-    async fn clip_locked(&self, key: &str, text: &str, voice: &str) -> Result<Clip> {
-        for ext in ["mp3", "wav"] {
-            if self.dir.join(format!("{key}.{ext}")).is_file() {
-                return Ok(Clip { key: key.to_string(), ext });
+    /// Like [`Self::clip`], but falls back to an offline Windows voice when an
+    /// online one fails. Returns the voice actually used.
+    pub async fn clip_or_fallback(&self, text: &str, voice: &str, lang: Lang) -> Result<(Clip, String)> {
+        match self.clip(text, voice).await {
+            Ok(clip) => Ok((clip, voice.to_string())),
+            Err(e) if !voice.starts_with("win:") => {
+                let Some(fallback) = Self::windows_default(lang) else { return Err(e) };
+                tracing::warn!("{voice} failed, falling back to {fallback}: {e:#}");
+                Ok((self.clip(text, &fallback).await?, fallback))
             }
+            Err(e) => Err(e),
         }
-        let _permit = self.permits.acquire().await?;
+    }
+
+    async fn clip_locked(&self, key: &str, text: &str, voice: &str) -> Result<Clip> {
+        if let Some(clip) = self.cached(text, voice) {
+            return Ok(clip);
+        }
         let (provider, name) = voice.split_once(':').ok_or_else(|| anyhow!("bad voice id {voice}"))?;
+        // The narrator is slow and serialized by the service itself; it must not
+        // hold up the fast voices' permits.
+        let _permit = if provider == "cosy" { None } else { Some(self.permits.acquire().await?) };
         let (bytes, ext) = match provider {
+            "cosy" => (cosy_synth(&self.http, &self.cosy, text, name).await?, "wav"),
+            "edge" => {
+                let (text, name) = (text.to_string(), name.to_string());
+                (tokio::task::spawn_blocking(move || edge_synth(&text, &name)).await??, "mp3")
+            }
             "azure" => {
                 let cfg = self.azure.as_ref().ok_or_else(|| anyhow!("Azure Speech is not configured"))?;
                 (azure_synth(&self.http, cfg, text, name).await?, "mp3")
@@ -174,6 +272,62 @@ impl Tts {
         write_atomic(&self.dir.join(format!("{key}.{ext}")), &bytes)?;
         Ok(Clip { key: key.to_string(), ext })
     }
+
+    /// Whether the narrator service is up and has its voice.
+    pub async fn narrator_ready(&self) -> Result<()> {
+        let voices: Vec<String> = serde_json::from_slice(
+            &self
+                .http
+                .get(format!("{}/voices", self.cosy.url.trim_end_matches('/')))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .context("CosyVoice service is not running")?
+                .error_for_status()?
+                .bytes()
+                .await?,
+        )?;
+        if !voices.contains(&self.cosy.voice) {
+            bail!("CosyVoice has no voice {:?} (it has {})", self.cosy.voice, voices.join(", "));
+        }
+        Ok(())
+    }
+}
+
+async fn cosy_synth(http: &reqwest::Client, cfg: &CosyConfig, text: &str, voice: &str) -> Result<Vec<u8>> {
+    let body = serde_json::json!({ "text": text, "voice": voice, "speed": 1.0, "style": cfg.style });
+    let resp = http
+        .post(format!("{}/tts", cfg.url.trim_end_matches('/')))
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&body)?)
+        // A long sentence takes a minute or more on an older GPU.
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .context("CosyVoice request")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("CosyVoice returned HTTP {status}: {}", resp.text().await.unwrap_or_default());
+    }
+    Ok(resp.bytes().await?.to_vec())
+}
+
+fn edge_synth(text: &str, voice: &str) -> Result<Vec<u8>> {
+    use msedge_tts::tts::{SpeechConfig, client::connect};
+    let config = SpeechConfig {
+        voice_name: voice.to_string(),
+        audio_format: "audio-24khz-48kbitrate-mono-mp3".into(),
+        pitch: 0,
+        rate: 0,
+        volume: 0,
+    };
+    let audio = connect()
+        .and_then(|mut c| c.synthesize(&escape_xml(text), &config))
+        .map_err(|e| anyhow!("Edge TTS: {e}"))?;
+    if audio.audio_bytes.is_empty() {
+        bail!("Edge TTS returned no audio");
+    }
+    Ok(audio.audio_bytes)
 }
 
 fn write_atomic(p: &Path, bytes: &[u8]) -> Result<()> {
@@ -269,5 +423,22 @@ mod tests {
         let wav = windows_synth("你好，这是一个测试。", zh.id.trim_start_matches("win:")).unwrap();
         assert_eq!(&wav[..4], b"RIFF");
         assert!(wav.len() > 10_000);
+    }
+
+    /// Needs the network; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn edge_voice_synthesizes() {
+        let mp3 = edge_synth("你好，这是一个“测试” & <示例>。", "zh-CN-XiaoxiaoNeural").unwrap();
+        assert!(mp3.len() > 5_000);
+    }
+
+    #[test]
+    fn narrator_style_changes_the_key() {
+        let dir = std::env::temp_dir();
+        let a = Tts::new(dir.clone(), None, CosyConfig::default()).unwrap();
+        let b = Tts::new(dir, None, CosyConfig { style: String::new(), ..CosyConfig::default() }).unwrap();
+        assert_ne!(a.key("你好", "cosy:default"), b.key("你好", "cosy:default"));
+        assert_eq!(a.key("你好", "edge:x"), b.key("你好", "edge:x"));
     }
 }
