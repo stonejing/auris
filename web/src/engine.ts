@@ -25,6 +25,8 @@ const PREFETCH = 4;
 const WORD_TICK_MS = 50;
 /** Pausing turns the voice down over this long instead of cutting it off. */
 const FADE_MS = 400;
+/** A clip that takes longer than this to start shows the loading spinner. */
+const LOADING_DELAY_MS = 250;
 /** How far a resume steps back, in seconds. */
 const RESUME_BACK_S = 0.3;
 
@@ -166,7 +168,13 @@ export class Engine {
     if (at === undefined && this.resume()) return;
     const seq = at ?? this.state.seq;
     const token = ++this.token;
-    this.set({ playing: true, loading: true, error: null });
+    this.set({ playing: true, error: null });
+    // A prefetched clip starts at once; only a slow one shows the spinner, so
+    // the button does not flicker between sentences.
+    let started = false;
+    const slow = window.setTimeout(() => {
+      if (token === this.token && !started) this.set({ loading: true });
+    }, LOADING_DELAY_MS);
     try {
       const target = await this.findSpeakable(seq, 1);
       if (token !== this.token) return;
@@ -191,6 +199,9 @@ export class Engine {
     } catch (e) {
       if (token !== this.token) return;
       this.set({ playing: false, loading: false, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      started = true;
+      window.clearTimeout(slow);
     }
   }
 
