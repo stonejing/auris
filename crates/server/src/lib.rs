@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use auris_core::calibre::{Book, Library};
+use auris_core::calibre::{Book, BookKey, Library};
 use auris_core::clean::Lang;
-use auris_core::config::Config;
+use auris_core::config::{Config, LibraryConfig};
 use auris_core::epub::BlockKind;
 use auris_core::store::{ChapterInfo, Note, Progress, Settings, Store};
 use auris_core::translate::{self, Gemini, Translation};
@@ -22,13 +22,16 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
+mod hp;
 mod pregen;
 mod settings;
 mod web;
 
 pub struct AppState {
     cfg: Config,
-    lib: Library,
+    /// The libraries that could be opened. Replaced when they are edited in
+    /// settings, so a new library shows up without a restart.
+    libs: std::sync::RwLock<Arc<Vec<Library>>>,
     store: Mutex<Store>,
     tts: Tts,
     /// Replaced when translation settings are saved, so they apply without a restart.
@@ -38,19 +41,24 @@ pub struct AppState {
     narrator: Mutex<pregen::NarratorStatus>,
     /// Nudges the narrator when the queue changes.
     pregen_wake: tokio::sync::Notify,
+    /// Replaced when Happy Path settings are saved.
+    happypath: std::sync::RwLock<Option<Arc<auris_core::happypath::HappyPath>>>,
+    /// Word statuses per (book, chapter), briefly, to stay under Happy Path's rate limit.
+    hp_marks: Mutex<HashMap<(BookKey, i64), (Instant, serde_json::Value)>>,
 }
 
 type S = State<Arc<AppState>>;
 
 impl AppState {
     pub fn new(cfg: Config) -> anyhow::Result<Arc<Self>> {
-        let lib = Library::open(&cfg.library)?;
+        let libs = std::sync::RwLock::new(Arc::new(open_libraries(&cfg.libraries)));
         let store = Store::open(&cfg.data_dir.join("auris.db"))?;
-        let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.azure.clone(), cfg.cosyvoice.clone())?;
+        let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.lark.clone())?;
         let gemini = std::sync::RwLock::new(cfg.gemini.clone().map(|g| Arc::new(Gemini::new(g))));
+        let happypath = cfg.happypath.clone().map(|c| Arc::new(auris_core::happypath::HappyPath::new(c)));
         Ok(Arc::new(Self {
             cfg,
-            lib,
+            libs,
             store: Mutex::new(store),
             tts,
             gemini,
@@ -58,9 +66,27 @@ impl AppState {
             books: Mutex::new(None),
             narrator: Mutex::default(),
             pregen_wake: tokio::sync::Notify::new(),
+            happypath: std::sync::RwLock::new(happypath),
+            hp_marks: Mutex::default(),
         }))
     }
 
+    fn libraries(&self) -> Arc<Vec<Library>> {
+        self.libs.read().unwrap().clone()
+    }
+
+    fn library(&self, id: &str) -> Result<Library, ApiError> {
+        self.libraries().iter().find(|l| l.id() == id).cloned().ok_or_else(|| ApiError::not_found("library not found"))
+    }
+
+    /// Reopens the libraries after they were edited.
+    fn set_libraries(&self, cfgs: &[LibraryConfig]) {
+        *self.libs.write().unwrap() = Arc::new(open_libraries(cfgs));
+        *self.books.lock().unwrap() = None;
+    }
+
+    /// The books of every library. A library that cannot be read (a drive that
+    /// is not plugged in) is left out rather than hiding the others.
     fn books(&self) -> anyhow::Result<Arc<Vec<Book>>> {
         let mut cache = self.books.lock().unwrap();
         if let Some((at, books)) = cache.as_ref() {
@@ -68,32 +94,49 @@ impl AppState {
                 return Ok(books.clone());
             }
         }
-        let books = Arc::new(self.lib.books()?);
+        let libs = self.libraries();
+        let mut all = Vec::new();
+        let mut last_err = None;
+        for lib in libs.iter() {
+            match lib.books() {
+                Ok(books) => all.extend(books),
+                Err(e) => {
+                    tracing::warn!("library {}: {e:#}", lib.id());
+                    last_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = last_err.filter(|_| all.is_empty()) {
+            return Err(e);
+        }
+        let books = Arc::new(all);
         *cache = Some((Instant::now(), books.clone()));
         Ok(books)
     }
 
-    fn book(&self, id: i64) -> Result<Book, ApiError> {
-        self.books()?.iter().find(|b| b.id == id).cloned().ok_or_else(|| ApiError::not_found("book not found"))
+    fn book(&self, key: &BookKey) -> Result<Book, ApiError> {
+        self.books()?
+            .iter()
+            .find(|b| b.lib == key.lib && b.id == key.id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("book not found"))
     }
 
     /// Imports the book on first use (or when the file or cleaner changed).
-    async fn ensure_imported(self: &Arc<Self>, id: i64) -> Result<(), ApiError> {
-        let book = self.book(id)?;
+    async fn ensure_imported(self: &Arc<Self>, key: &BookKey) -> Result<(), ApiError> {
+        let book = self.book(key)?;
+        let lib = self.library(&key.lib)?;
         if !import::can_import(&book) {
             return Err(ApiError::unprocessable(format!("暂不支持该格式（{}）", book.formats.join(", "))));
         }
         let _guard = self.import_lock.lock().await;
         let st = self.clone();
         let started = Instant::now();
-        let did = tokio::task::spawn_blocking(move || {
-            let mut store = st.store.lock().unwrap();
-            import::ensure(&mut store, &st.lib, &st.cfg, &book)
-        })
-        .await?
-        .map_err(ApiError::unprocessable)?;
+        let did = tokio::task::spawn_blocking(move || import::ensure(&st.store, &lib, &st.cfg, &book))
+            .await?
+            .map_err(ApiError::unprocessable)?;
         if did {
-            tracing::info!("imported book {id} in {:?}", started.elapsed());
+            tracing::info!("imported book {key} in {:?}", started.elapsed());
         }
         Ok(())
     }
@@ -104,21 +147,35 @@ impl AppState {
             Lang::En => &settings.voice_en,
             Lang::Ja => &settings.voice_ja,
         };
-        chosen.clone().unwrap_or_else(|| self.tts.default_voice(lang))
+        // Older versions also had Windows (`win:`) and Azure (`azure:`) voices; those are gone.
+        chosen.clone().filter(|v| v.starts_with("edge:")).unwrap_or_else(|| self.tts.default_voice(lang))
     }
+}
+
+fn open_libraries(cfgs: &[LibraryConfig]) -> Vec<Library> {
+    cfgs.iter()
+        .filter_map(|c| match Library::open(&c.id, &c.path) {
+            Ok(lib) => Some(lib),
+            Err(e) => {
+                tracing::warn!("library {} ({}): {e:#}", c.name, c.path.display());
+                None
+            }
+        })
+        .collect()
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/books", get(list_books))
-        .route("/books/{id}", get(book_detail))
-        .route("/books/{id}/cover", get(cover))
-        .route("/books/{id}/outline", get(outline))
-        .route("/books/{id}/chapters/{idx}", get(chapter))
-        .route("/books/{id}/tts/{seq}", get(tts_clip))
-        .route("/books/{id}/progress", get(get_progress).put(put_progress))
-        .route("/books/{id}/notes", get(list_notes).post(add_note))
-        .route("/books/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
+        .route("/books/{lib}/{id}", get(book_detail))
+        .route("/books/{lib}/{id}/cover", get(cover))
+        .route("/books/{lib}/{id}/image", get(image))
+        .route("/books/{lib}/{id}/outline", get(outline))
+        .route("/books/{lib}/{id}/chapters/{idx}", get(chapter))
+        .route("/books/{lib}/{id}/tts/{seq}", get(tts_clip))
+        .route("/books/{lib}/{id}/progress", get(get_progress).put(put_progress))
+        .route("/books/{lib}/{id}/notes", get(list_notes).post(add_note))
+        .route("/books/{lib}/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
         .route("/audio/{file}", get(audio))
         .route("/settings", get(get_settings).put(put_settings))
@@ -128,7 +185,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tts/preview", post(settings::preview_voice))
         .route("/cache/audio", delete(settings::clear_audio))
         .route("/cache/converted", delete(settings::clear_converted))
+        .route("/libraries", get(settings::list_libraries).post(settings::add_library))
+        .route("/libraries/{lib}", patch(settings::edit_library).delete(settings::remove_library))
         .route("/library/rescan", post(settings::rescan))
+        .route("/hp/status", get(hp::status))
+        .route("/hp/lookup", post(hp::lookup))
+        .route("/hp/marks", post(hp::marks))
+        .route("/hp/known", post(hp::known))
+        .route("/hp/review", get(hp::review))
         .with_state(state);
     Router::new()
         .nest("/api", api)
@@ -139,6 +203,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// Binds and serves until the process exits.
 pub async fn serve(state: Arc<AppState>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
     tokio::spawn(pregen::run(state.clone()));
+    tokio::spawn(hp::resend_pending(state.clone()));
     axum::serve(listener, router(state)).await.context("server stopped")
 }
 
@@ -170,24 +235,34 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
+/// `/books/{lib}/{id}`.
+type KeyPath = Path<(String, i64)>;
+
+fn key((lib, id): (String, i64)) -> BookKey {
+    BookKey::new(lib, id)
+}
+
 #[derive(Serialize)]
 struct BookView {
+    /// `<library>/<id>`, what the client names the book by.
+    key: BookKey,
     #[serde(flatten)]
     book: Book,
     importable: bool,
     progress: Option<Progress>,
 }
 
+impl BookView {
+    fn new(book: Book, progress: Option<Progress>) -> Self {
+        Self { key: book.key(), importable: import::can_import(&book), progress, book }
+    }
+}
+
 async fn list_books(State(s): S) -> ApiResult<Vec<BookView>> {
     let books = s.books()?;
-    let progress: HashMap<i64, Progress> =
-        s.store.lock().unwrap().all_progress(None)?.into_iter().map(|p| (p.book, p)).collect();
-    Ok(Json(
-        books
-            .iter()
-            .map(|b| BookView { importable: import::can_import(b), progress: progress.get(&b.id).cloned(), book: b.clone() })
-            .collect(),
-    ))
+    let mut progress: HashMap<BookKey, Progress> =
+        s.store.lock().unwrap().all_progress()?.into_iter().map(|p| (p.book.clone(), p)).collect();
+    Ok(Json(books.iter().map(|b| BookView::new(b.clone(), progress.remove(&b.key()))).collect()))
 }
 
 #[derive(Serialize)]
@@ -197,18 +272,46 @@ struct BookDetail {
     description: Vec<String>,
 }
 
-async fn book_detail(State(s): S, Path(id): Path<i64>) -> ApiResult<BookDetail> {
-    let book = s.book(id)?;
-    let description = s.lib.description(id)?;
-    let progress = s.store.lock().unwrap().progress(id)?;
-    Ok(Json(BookDetail { view: BookView { importable: import::can_import(&book), progress, book }, description }))
+async fn book_detail(State(s): S, Path(p): KeyPath) -> ApiResult<BookDetail> {
+    let key = key(p);
+    let book = s.book(&key)?;
+    let description = s.library(&key.lib)?.description(key.id)?;
+    let progress = s.store.lock().unwrap().progress(&key)?;
+    Ok(Json(BookDetail { view: BookView::new(book, progress), description }))
 }
 
-async fn cover(State(s): S, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    let book = s.book(id)?;
-    let path = s.lib.cover_path(&book).ok_or_else(|| ApiError::not_found("no cover"))?;
+async fn cover(State(s): S, Path(p): KeyPath) -> Result<Response, ApiError> {
+    let key = key(p);
+    let book = s.book(&key)?;
+    let path = s.library(&key.lib)?.cover_path(&book).ok_or_else(|| ApiError::not_found("no cover"))?;
     let bytes = tokio::fs::read(path).await?;
     Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=3600")], bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct ImageQuery {
+    /// The path inside the EPUB that an image block names.
+    path: String,
+}
+
+/// A picture from the book, read out of the EPUB the book was imported from.
+async fn image(State(s): S, Path(p): KeyPath, axum::extract::Query(q): axum::extract::Query<ImageQuery>) -> Result<Response, ApiError> {
+    let key = key(p);
+    let source = s.store.lock().unwrap().imported_source(&key)?.ok_or_else(|| ApiError::not_found("book not imported"))?;
+    let name = q.path.clone();
+    let bytes = tokio::task::spawn_blocking(move || auris_core::epub::resource(std::path::Path::new(&source.path), &name))
+        .await
+        .context("read image")?
+        .map_err(|_| ApiError::not_found("image not in book"))?;
+    let ext = q.path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "max-age=86400")], bytes).into_response())
 }
 
 #[derive(Serialize)]
@@ -217,9 +320,10 @@ struct Outline {
     total: i64,
 }
 
-async fn outline(State(s): S, Path(id): Path<i64>) -> ApiResult<Outline> {
-    s.ensure_imported(id).await?;
-    let chapters = s.store.lock().unwrap().outline(id)?;
+async fn outline(State(s): S, Path(p): KeyPath) -> ApiResult<Outline> {
+    let key = key(p);
+    s.ensure_imported(&key).await?;
+    let chapters = s.store.lock().unwrap().outline(&key)?;
     let total = chapters.last().map(|c| c.first_seq + c.count).unwrap_or(0);
     Ok(Json(Outline { chapters, total }))
 }
@@ -231,6 +335,13 @@ struct SentenceView {
     speak: bool,
     lang: Lang,
     br: bool,
+    /// Japanese text split into `[text, reading]` parts, with a kana reading
+    /// over kanji (empty elsewhere).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ruby: Option<Vec<auris_core::furigana::Part>>,
+    /// Japanese words that can be tapped to look up, with their dictionary forms.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    words: Vec<auris_core::furigana::Word>,
 }
 
 #[derive(Serialize)]
@@ -245,11 +356,12 @@ struct ChapterView {
     paras: Vec<ParaView>,
 }
 
-async fn chapter(State(s): S, Path((id, idx)): Path<(i64, i64)>) -> ApiResult<ChapterView> {
-    let segments = s.store.lock().unwrap().chapter(id, idx)?;
+async fn chapter(State(s): S, Path((lib, id, idx)): Path<(String, i64, i64)>) -> ApiResult<ChapterView> {
+    let segments = s.store.lock().unwrap().chapter(&BookKey::new(lib, id), idx)?;
     if segments.is_empty() {
         return Err(ApiError::not_found("chapter not found"));
     }
+    let japanese = japanese_chapter(&segments);
     let mut paras: Vec<ParaView> = Vec::new();
     let mut last_para = -1;
     for seg in segments {
@@ -257,15 +369,25 @@ async fn chapter(State(s): S, Path((id, idx)): Path<(i64, i64)>) -> ApiResult<Ch
             paras.push(ParaView { kind: seg.kind, sentences: Vec::new() });
             last_para = seg.para;
         }
+        let is_ja = seg.lang == Lang::Ja || (seg.lang == Lang::Zh && japanese);
         paras.last_mut().unwrap().sentences.push(SentenceView {
             seq: seg.seq,
             speak: !seg.tts.is_empty(),
+            ruby: if is_ja { auris_core::furigana::annotate(&seg.raw) } else { None },
+            words: if is_ja { auris_core::furigana::words(&seg.raw) } else { Vec::new() },
             text: seg.raw,
             lang: seg.lang,
             br: seg.line_end,
         });
     }
     Ok(Json(ChapterView { idx, paras }))
+}
+
+/// A line of only kanji reads as Chinese on its own; in a mostly Japanese
+/// chapter it is Japanese too.
+pub(crate) fn japanese_chapter(segments: &[auris_core::store::Segment]) -> bool {
+    let ja = segments.iter().filter(|g| g.lang == Lang::Ja).count();
+    ja > 0 && ja * 2 >= segments.iter().filter(|g| matches!(g.lang, Lang::Ja | Lang::Zh)).count()
 }
 
 #[derive(Serialize)]
@@ -275,12 +397,15 @@ struct ClipView {
     voice: String,
     /// The narrator's pre-generated audio rather than the fast voice.
     narrated: bool,
+    /// When each word is spoken, placed in the sentence's text; empty when the
+    /// voice does not report it (the player then estimates).
+    words: Vec<auris_core::tts::WordSpan>,
 }
 
-async fn tts_clip(State(s): S, Path((id, seq)): Path<(i64, i64)>) -> ApiResult<ClipView> {
+async fn tts_clip(State(s): S, Path((lib, id, seq)): Path<(String, i64, i64)>) -> ApiResult<ClipView> {
     let (seg, settings) = {
         let store = s.store.lock().unwrap();
-        (store.segment(id, seq)?, store.settings()?)
+        (store.segment(&BookKey::new(lib, id), seq)?, store.settings()?)
     };
     let seg = seg.ok_or_else(|| ApiError::not_found("sentence not found"))?;
     if seg.tts.is_empty() {
@@ -290,11 +415,13 @@ async fn tts_clip(State(s): S, Path((id, seq)): Path<(i64, i64)>) -> ApiResult<C
     if settings.narrated {
         let narrator = s.tts.narrator();
         if let Some(clip) = s.tts.cached(&seg.tts, &narrator) {
-            return Ok(Json(ClipView { seq, url: url(&clip), voice: narrator, narrated: true }));
+            return Ok(Json(ClipView { seq, url: url(&clip), voice: narrator, narrated: true, words: Vec::new() }));
         }
     }
-    let (clip, voice) = s.tts.clip_or_fallback(&seg.tts, &s.voice_for(seg.lang, &settings), seg.lang).await?;
-    Ok(Json(ClipView { seq, url: url(&clip), voice, narrated: false }))
+    let voice = s.voice_for(seg.lang, &settings);
+    let clip = s.tts.clip(&seg.tts, &voice).await?;
+    let words = s.tts.words(&clip).map(|w| auris_core::tts::align_words(&seg.raw, &w)).unwrap_or_default();
+    Ok(Json(ClipView { seq, url: url(&clip), voice, narrated: false, words }))
 }
 
 async fn audio(State(s): S, Path(file): Path<String>) -> Result<Response, ApiError> {
@@ -305,8 +432,8 @@ async fn audio(State(s): S, Path(file): Path<String>) -> Result<Response, ApiErr
         .into_response())
 }
 
-async fn get_progress(State(s): S, Path(id): Path<i64>) -> ApiResult<Option<Progress>> {
-    Ok(Json(s.store.lock().unwrap().progress(id)?))
+async fn get_progress(State(s): S, Path(p): KeyPath) -> ApiResult<Option<Progress>> {
+    Ok(Json(s.store.lock().unwrap().progress(&key(p))?))
 }
 
 #[derive(Deserialize)]
@@ -314,8 +441,8 @@ struct ProgressBody {
     seq: i64,
 }
 
-async fn put_progress(State(s): S, Path(id): Path<i64>, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
-    s.store.lock().unwrap().set_progress(id, body.seq)?;
+async fn put_progress(State(s): S, Path(p): KeyPath, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
+    s.store.lock().unwrap().set_progress(&key(p), body.seq)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -337,12 +464,13 @@ struct PregenView {
     style: String,
 }
 
-async fn pregen_view(s: &Arc<AppState>, id: i64) -> Result<PregenView, ApiError> {
+async fn pregen_view(s: &Arc<AppState>, key: &BookKey) -> Result<PregenView, ApiError> {
     let st = s.clone();
+    let k = key.clone();
     let (entry, done, total) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let (entry, sentences) = {
             let store = st.store.lock().unwrap();
-            (store.pregen(id)?, store.speakable(id)?)
+            (store.pregen(&k)?, store.speakable(&k)?)
         };
         let voice = st.tts.narrator();
         let done = sentences.iter().filter(|(_, t)| st.tts.cached(t, &voice).is_some()).count();
@@ -356,7 +484,7 @@ async fn pregen_view(s: &Arc<AppState>, id: i64) -> Result<PregenView, ApiError>
         done_at: entry.and_then(|e| e.done_at),
         done,
         total,
-        active: status.book == Some(id),
+        active: status.book.as_ref() == Some(key),
         online: status.online,
         error: status.error,
         eta_secs,
@@ -365,28 +493,30 @@ async fn pregen_view(s: &Arc<AppState>, id: i64) -> Result<PregenView, ApiError>
     })
 }
 
-async fn get_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
-    Ok(Json(pregen_view(&s, id).await?))
+async fn get_pregen(State(s): S, Path(p): KeyPath) -> ApiResult<PregenView> {
+    Ok(Json(pregen_view(&s, &key(p)).await?))
 }
 
 /// Queues the whole book for the narrator (importing it first if need be).
-async fn put_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
-    s.ensure_imported(id).await?;
+async fn put_pregen(State(s): S, Path(p): KeyPath) -> ApiResult<PregenView> {
+    let key = key(p);
+    s.ensure_imported(&key).await?;
     {
         let store = s.store.lock().unwrap();
-        store.add_pregen(id)?;
+        store.add_pregen(&key)?;
         // Asking again re-checks a finished book, e.g. after the text changed.
-        store.set_pregen_done(id, false)?;
+        store.set_pregen_done(&key, false)?;
     }
     s.pregen_wake.notify_one();
-    Ok(Json(pregen_view(&s, id).await?))
+    Ok(Json(pregen_view(&s, &key).await?))
 }
 
 /// Stops narrating the book; what was generated stays in the cache.
-async fn delete_pregen(State(s): S, Path(id): Path<i64>) -> ApiResult<PregenView> {
-    s.store.lock().unwrap().remove_pregen(id)?;
+async fn delete_pregen(State(s): S, Path(p): KeyPath) -> ApiResult<PregenView> {
+    let key = key(p);
+    s.store.lock().unwrap().remove_pregen(&key)?;
     s.pregen_wake.notify_one();
-    Ok(Json(pregen_view(&s, id).await?))
+    Ok(Json(pregen_view(&s, &key).await?))
 }
 
 #[derive(Serialize)]
@@ -412,8 +542,8 @@ async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<Sta
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_notes(State(s): S, Path(id): Path<i64>) -> ApiResult<Vec<Note>> {
-    Ok(Json(s.store.lock().unwrap().notes(id)?))
+async fn list_notes(State(s): S, Path(p): KeyPath) -> ApiResult<Vec<Note>> {
+    Ok(Json(s.store.lock().unwrap().notes(&key(p))?))
 }
 
 #[derive(Deserialize)]
@@ -424,16 +554,17 @@ struct NewNote {
     note: String,
 }
 
-async fn add_note(State(s): S, Path(id): Path<i64>, Json(body): Json<NewNote>) -> ApiResult<Note> {
+async fn add_note(State(s): S, Path(p): KeyPath, Json(body): Json<NewNote>) -> ApiResult<Note> {
+    let key = key(p);
     let quote = body.quote.trim();
     if quote.is_empty() {
         return Err(ApiError::unprocessable("quote is empty"));
     }
     let store = s.store.lock().unwrap();
-    if store.segment(id, body.seq)?.is_none() {
+    if store.segment(&key, body.seq)?.is_none() {
         return Err(ApiError::not_found("sentence not found"));
     }
-    Ok(Json(store.add_note(id, body.seq, quote, body.note.trim())?))
+    Ok(Json(store.add_note(&key, body.seq, quote, body.note.trim())?))
 }
 
 #[derive(Deserialize)]
@@ -463,7 +594,7 @@ struct TranslateBody {
     /// The surrounding passage, used only to pick the right sense.
     #[serde(default)]
     context: String,
-    book: Option<i64>,
+    book: Option<BookKey>,
     seq: Option<i64>,
 }
 
@@ -501,6 +632,6 @@ async fn translate_text(State(s): S, Json(body): Json<TranslateBody>) -> ApiResu
         tracing::warn!("translate failed: {e:#}");
         ApiError(StatusCode::BAD_GATEWAY, format!("翻译失败：{e:#}"))
     })?;
-    s.store.lock().unwrap().save_translation(&key, body.book, body.seq, text, &serde_json::to_string(&result)?)?;
+    s.store.lock().unwrap().save_translation(&key, body.book.as_ref(), body.seq, text, &serde_json::to_string(&result)?)?;
     Ok(Json(TranslateView { result, source, target, cached: false }))
 }

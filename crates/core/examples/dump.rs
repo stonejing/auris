@@ -3,7 +3,7 @@ use auris_core::{calibre::Library, clean, epub};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let lib = Library::open(&args[1])?;
+    let lib = Library::open("main", &args[1])?;
     let only: Option<i64> = args.get(2).and_then(|s| s.parse().ok());
     let (mut ok, mut fail) = (0, 0);
     for book in lib.books()? {

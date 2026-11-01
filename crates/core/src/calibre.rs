@@ -3,14 +3,59 @@
 //! The database is always opened with `mode=ro`; Auris never writes to it.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A book across libraries: Calibre ids are only unique within one library.
+/// Written `<library>/<id>`, in URLs and JSON alike.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BookKey {
+    pub lib: String,
+    pub id: i64,
+}
+
+impl BookKey {
+    pub fn new(lib: impl Into<String>, id: i64) -> Self {
+        Self { lib: lib.into(), id }
+    }
+}
+
+impl fmt::Display for BookKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.lib, self.id)
+    }
+}
+
+impl FromStr for BookKey {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (lib, id) = s.rsplit_once('/').with_context(|| format!("bad book key {s:?}"))?;
+        Ok(Self::new(lib, id.parse().with_context(|| format!("bad book key {s:?}"))?))
+    }
+}
+
+impl Serialize for BookKey {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for BookKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Book {
+    /// The library this book is in.
+    pub lib: String,
     pub id: i64,
     pub title: String,
     pub authors: Vec<String>,
@@ -28,18 +73,30 @@ pub struct Book {
     files: HashMap<String, String>,
 }
 
+impl Book {
+    pub fn key(&self) -> BookKey {
+        BookKey::new(self.lib.clone(), self.id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Library {
+    id: String,
     root: PathBuf,
 }
 
 impl Library {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+    /// `id` is Auris's name for the library; it ends up in every [`BookKey`].
+    pub fn open(id: impl Into<String>, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         if !root.join("metadata.db").is_file() {
             bail!("no metadata.db in {}", root.display());
         }
-        Ok(Self { root })
+        Ok(Self { id: id.into(), root })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn root(&self) -> &Path {
@@ -101,6 +158,7 @@ impl Library {
             formats.sort();
             let series = series.get(&id).and_then(|s| s.first().cloned());
             out.push(Book {
+                lib: self.id.clone(),
                 id,
                 title,
                 authors: authors.get(&id).cloned().unwrap_or_default(),

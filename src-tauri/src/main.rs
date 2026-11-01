@@ -33,7 +33,11 @@ fn main() {
                     }
                 });
             }
-            let url = format!("http://127.0.0.1:{port}/").parse()?;
+            // `AURIS_DEV_URL` points the window at the Vite dev server instead,
+            // for hot reload while developing (see dev.ps1 -Desktop).
+            let url = std::env::var("AURIS_DEV_URL")
+                .unwrap_or_else(|_| format!("http://127.0.0.1:{port}/"))
+                .parse()?;
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Auris")
                 .inner_size(1200.0, 820.0)

@@ -1,8 +1,8 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { api, type Book, type Lang } from "./api";
+import { api, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
 import { Icon } from "./icons";
 
-/** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `series:牛津通识读本`). */
+/** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `lib:main`, `series:牛津通识读本`). */
 type Shelf = string;
 type Sort = "added" | "listened" | "title" | "author";
 
@@ -61,6 +61,8 @@ function matches(b: Book, shelf: Shelf): boolean {
       if (key === "finished") return status(b) === "finished";
       if (key === "recent") return isRecent(b);
       return true;
+    case "lib":
+      return b.lib === key;
     case "lang":
       return bookLang(b) === key;
     case "format":
@@ -115,16 +117,51 @@ function loadPrefs(): Prefs {
   }
 }
 
-export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => void; onOpenSettings: () => void }) {
+const LOAD_RETRY_MS = 2000;
+
+export function Library({ onOpen, onOpenSettings }: { onOpen: (key: string) => void; onOpenSettings: () => void }) {
   const [books, setBooks] = useState<Book[] | null>(null);
+  const [libs, setLibs] = useState<LibraryInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [prefs, setPrefs] = useState(loadPrefs);
   const [drawer, setDrawer] = useState(false);
 
   useEffect(() => {
-    api.books().then(setBooks, (e: Error) => setError(e.message));
+    // The server may be restarting (a rebuild in development, a wake from sleep):
+    // keep trying instead of leaving the error up until someone reloads.
+    let timer = 0;
+    let cancelled = false;
+    const load = () => {
+      api.books().then(
+        (b) => {
+          if (cancelled) return;
+          setError(null);
+          setBooks(b);
+          api.libraries().then((v) => !cancelled && setLibs(v.libraries), () => undefined);
+        },
+        (e: Error) => {
+          if (cancelled) return;
+          const retry = serverDown(e);
+          setError(retry ? `${e.message}（正在重试…）` : e.message);
+          if (retry) timer = window.setTimeout(load, LOAD_RETRY_MS);
+        },
+      );
+    };
+    load();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, []);
+
+  // A library that was removed in settings no longer has a shelf.
+  useEffect(() => {
+    const [group, ...rest] = prefs.shelf.split(":");
+    if (group === "lib" && libs.length > 0 && !libs.some((l) => l.id === rest.join(":"))) {
+      setPrefs((p) => ({ ...p, shelf: "shelf:all" }));
+    }
+  }, [libs, prefs.shelf]);
 
   useEffect(() => {
     try {
@@ -162,13 +199,24 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => vo
 
   if (error) return <div className="center-note">无法读取书库：{error}</div>;
   if (!books) return <div className="center-note">正在读取书库…</div>;
+  if (books.length === 0 && libs.every((l) => !l.ok)) {
+    return (
+      <div className="center-note">
+        <p>{libs.length === 0 ? "还没有添加 Calibre 书库" : "书库文件夹都打不开（移动了，或所在的硬盘没有接上）"}</p>
+        <button className="btn" onClick={onOpenSettings}>
+          去设置里添加书库
+        </button>
+      </div>
+    );
+  }
 
-  const title = shelfTitle(prefs.shelf);
+  const title = shelfTitle(prefs.shelf, libs);
 
   return (
     <div className={drawer ? "library-shell drawer-open" : "library-shell"}>
       <Sidebar
         books={pool}
+        libs={libs}
         shelf={prefs.shelf}
         onSelect={(shelf) => {
           update({ shelf });
@@ -198,7 +246,7 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => vo
             <h2 className="section-title">继续收听</h2>
             <div className="recent-row">
               {recent.map((b) => (
-                <button key={b.id} className="recent-card" onClick={() => onOpen(b.id)}>
+                <button key={b.key} className="recent-card" onClick={() => onOpen(b.key)}>
                   <Cover book={b} />
                   <div className="recent-meta">
                     <div className="book-title">{b.title}</div>
@@ -242,9 +290,9 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => vo
             <div className="grid">
               {shown.map((b) => (
                 <button
-                  key={b.id}
+                  key={b.key}
                   className={b.importable ? "book" : "book disabled"}
-                  onClick={() => b.importable && onOpen(b.id)}
+                  onClick={() => b.importable && onOpen(b.key)}
                   title={b.importable ? b.title : `暂不支持：${b.formats.join(", ")}`}
                 >
                   <div className="cover-wrap">
@@ -269,10 +317,11 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (id: number) => vo
   );
 }
 
-function shelfTitle(shelf: Shelf): string {
+function shelfTitle(shelf: Shelf, libs: LibraryInfo[]): string {
   const [group, ...rest] = shelf.split(":");
   const key = rest.join(":");
   if (group === "shelf") return SHELVES.find((s) => s.key === key)?.label ?? "全部书籍";
+  if (group === "lib") return libs.find((l) => l.id === key)?.name ?? "书库";
   if (group === "lang") return LANG_LABEL[key as Lang] ?? key;
   if (group === "format") return FORMATS.find((f) => f.key === key)?.label ?? key;
   return key;
@@ -293,11 +342,13 @@ const FORMATS = [
 
 function Sidebar({
   books,
+  libs,
   shelf,
   onSelect,
   onSettings,
 }: {
   books: Book[];
+  libs: LibraryInfo[];
   shelf: Shelf;
   onSelect: (s: Shelf) => void;
   onSettings: () => void;
@@ -306,13 +357,14 @@ function Sidebar({
     const c = (pred: (b: Book) => boolean) => books.filter(pred).length;
     return {
       shelf: Object.fromEntries(SHELVES.map((s) => [s.key, c((b) => matches(b, `shelf:${s.key}`))])),
+      lib: Object.fromEntries(libs.map((l) => [l.id, c((b) => b.lib === l.id)])),
       lang: Object.fromEntries((["zh", "en", "ja"] as Lang[]).map((l) => [l, c((b) => bookLang(b) === l)])),
       format: Object.fromEntries(FORMATS.map((f) => [f.key, c((b) => formatGroup(b) === f.key)])),
       series: countBy(books, (b) => (b.series ? [b.series] : [])),
       authors: countBy(books, (b) => b.authors),
       tags: countBy(books, (b) => b.tags),
     };
-  }, [books]);
+  }, [books, libs]);
 
   const item = (key: Shelf, label: string, count: number) => (
     <button key={key} className={shelf === key ? "side-item on" : "side-item"} onClick={() => onSelect(key)}>
@@ -331,6 +383,12 @@ function Sidebar({
         <div className="side-group">
           {SHELVES.map((s) => item(`shelf:${s.key}`, s.label, counts.shelf[s.key]))}
         </div>
+        {libs.length > 1 && (
+          <div className="side-group">
+            <div className="side-head">书库</div>
+            {libs.map((l) => item(`lib:${l.id}`, l.name, counts.lib[l.id] ?? 0))}
+          </div>
+        )}
         <div className="side-group">
           <div className="side-head">语言</div>
           {(["zh", "en", "ja"] as Lang[]).map((l) => counts.lang[l] > 0 && item(`lang:${l}`, LANG_LABEL[l], counts.lang[l]))}
@@ -383,7 +441,7 @@ function CollapsibleGroup({
   );
 }
 
-export function Cover({ book, size }: { book: Pick<Book, "id" | "title" | "has_cover">; size?: "small" }) {
+export function Cover({ book, size }: { book: Pick<Book, "key" | "title" | "has_cover">; size?: "small" }) {
   const cls = size === "small" ? "cover small" : "cover";
   if (!book.has_cover) {
     return (
@@ -392,5 +450,5 @@ export function Cover({ book, size }: { book: Pick<Book, "id" | "title" | "has_c
       </div>
     );
   }
-  return <img className={cls} src={api.coverUrl(book.id)} alt="" loading="lazy" />;
+  return <img className={cls} src={api.coverUrl(book.key)} alt="" loading="lazy" />;
 }

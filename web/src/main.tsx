@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import { api, type BookDetail, type SettingsView } from "./api";
+import { api, serverDown, type BookDetail, type SettingsView } from "./api";
 import { Engine } from "./engine";
 import { Library } from "./Library";
 import { MiniPlayer } from "./MiniPlayer";
@@ -8,10 +8,14 @@ import { Player } from "./Player";
 import { SettingsPage } from "./SettingsPage";
 import "./styles.css";
 
-/** `#/` is the library, `#/book/<id>` the player, `#/settings` the settings page. */
-function parseRoute(): number | null {
-  const m = /^#\/book\/(\d+)/.exec(window.location.hash);
-  return m ? Number(m[1]) : null;
+/**
+ * `#/` is the library, `#/book/<library>/<id>` the player, `#/settings` the
+ * settings page. `#/book/<id>`, from before there were several libraries, is a
+ * book in the main library.
+ */
+function parseRoute(): string | null {
+  const m = /^#\/book\/(?:([a-z0-9-]+)\/)?(\d+)/.exec(window.location.hash);
+  return m ? `${m[1] ?? "main"}/${m[2]}` : null;
 }
 
 function isSettingsRoute(): boolean {
@@ -24,18 +28,20 @@ export interface Session {
   engine: Engine;
 }
 
+const OPEN_RETRY_MS = 2000;
+
 function App() {
-  const [bookId, setBookId] = useState(parseRoute);
+  const [bookKey, setBookKey] = useState(parseRoute);
   const [onSettings, setOnSettings] = useState(isSettingsRoute);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const sessionRef = useRef<Session | null>(null);
-  const loading = useRef<number | null>(null);
+  const loading = useRef<string | null>(null);
 
   useEffect(() => {
     const onHash = () => {
-      setBookId(parseRoute());
+      setBookKey(parseRoute());
       setOnSettings(isSettingsRoute());
     };
     window.addEventListener("hashchange", onHash);
@@ -48,32 +54,47 @@ function App() {
 
   // Opening a different book replaces the session (and stops the old book).
   useEffect(() => {
-    if (bookId === null || sessionRef.current?.book.id === bookId || loading.current === bookId) return;
-    loading.current = bookId;
+    if (bookKey === null || sessionRef.current?.book.key === bookKey || loading.current === bookKey) return;
+    loading.current = bookKey;
     setOpenError(null);
-    Promise.all([api.book(bookId), api.outline(bookId), api.settings()]).then(
-      ([book, outline, s]) => {
-        if (loading.current !== bookId) return;
-        loading.current = null;
-        sessionRef.current?.engine.destroy();
-        const next = { book, engine: new Engine(bookId, outline, book.progress?.seq ?? 0, s.settings.rate) };
-        sessionRef.current = next;
-        setSession(next);
-        setSettings(s);
-      },
-      (e: Error) => {
-        if (loading.current !== bookId) return;
-        loading.current = null;
-        setOpenError(e.message);
-      },
-    );
-  }, [bookId]);
+    let timer = 0;
+    const open = () =>
+      Promise.all([api.book(bookKey), api.outline(bookKey), api.settings()]).then(
+        ([book, outline, s]) => {
+          if (loading.current !== bookKey) return;
+          loading.current = null;
+          sessionRef.current?.engine.destroy();
+          const next = { book, engine: new Engine(bookKey, outline, book.progress?.seq ?? 0, s.settings.rate) };
+          sessionRef.current = next;
+          setSession(next);
+          setSettings(s);
+        },
+        (e: Error) => {
+          if (loading.current !== bookKey) return;
+          if (serverDown(e)) {
+            // The server is restarting: try again rather than give up on the book.
+            setOpenError(`${e.message}（正在重试…）`);
+            timer = window.setTimeout(open, OPEN_RETRY_MS);
+            return;
+          }
+          loading.current = null;
+          setOpenError(e.message);
+        },
+      );
+    open();
+    return () => {
+      if (!timer) return;
+      // Left while waiting to retry: coming back must start over.
+      window.clearTimeout(timer);
+      if (loading.current === bookKey) loading.current = null;
+    };
+  }, [bookKey]);
 
   const goLibrary = useCallback(() => {
     window.location.hash = "#/";
   }, []);
-  const goBook = useCallback((id: number) => {
-    window.location.hash = `#/book/${id}`;
+  const goBook = useCallback((key: string) => {
+    window.location.hash = `#/book/${key}`;
   }, []);
 
   const changeSettings = useCallback((patch: Partial<SettingsView["settings"]>) => {
@@ -105,9 +126,9 @@ function App() {
         onBeforePreview={() => sessionRef.current?.engine.pause()}
       />
     );
-  } else if (bookId === null) {
+  } else if (bookKey === null) {
     view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} />;
-  } else if (session?.book.id === bookId && settings) {
+  } else if (session?.book.key === bookKey && settings) {
     view = (
       <Player
         engine={session.engine}
@@ -130,11 +151,11 @@ function App() {
     view = <div className="center-note">正在解析这本书…（首次打开需要几秒）</div>;
   }
 
-  const showMini = session !== null && session.book.id !== bookId;
+  const showMini = session !== null && session.book.key !== bookKey;
   return (
     <div className="app">
       <div className="view">{view}</div>
-      {showMini && <MiniPlayer session={session} onOpen={() => goBook(session.book.id)} onClose={closeSession} />}
+      {showMini && <MiniPlayer session={session} onOpen={() => goBook(session.book.key)} onClose={closeSession} />}
       {session && <MediaControls session={session} />}
     </div>
   );
@@ -152,7 +173,7 @@ function MediaControls({ session }: { session: Session }) {
       title: chapterTitle ?? book.title,
       artist: book.authors.join("、"),
       album: book.title,
-      artwork: book.has_cover ? [{ src: api.coverUrl(book.id), type: "image/jpeg" }] : [],
+      artwork: book.has_cover ? [{ src: api.coverUrl(book.key), type: "image/jpeg" }] : [],
     });
   }, [book, chapterTitle]);
 

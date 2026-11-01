@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use auris_core::calibre::BookKey;
 use serde::Serialize;
 
 use crate::AppState;
@@ -18,7 +19,7 @@ pub struct NarratorStatus {
     /// Why it is offline.
     pub error: Option<String>,
     /// The book being narrated.
-    pub book: Option<i64>,
+    pub book: Option<BookKey>,
     /// Seconds of work per sentence, smoothed; for the time estimate.
     pub secs_per_sentence: Option<f64>,
 }
@@ -59,12 +60,12 @@ pub async fn run(state: Arc<AppState>) {
             let mut st = state.narrator.lock().unwrap();
             st.online = Some(true);
             st.error = None;
-            st.book = Some(book);
+            st.book = Some(book.clone());
         }
-        match narrate_book(&state, book).await {
+        match narrate_book(&state, &book).await {
             Ok(true) => {
                 tracing::info!("narrated all of book {book}");
-                if let Err(e) = state.store.lock().unwrap().set_pregen_done(book, true) {
+                if let Err(e) = state.store.lock().unwrap().set_pregen_done(&book, true) {
                     tracing::error!("pregen done: {e:#}");
                 }
             }
@@ -79,7 +80,7 @@ pub async fn run(state: Arc<AppState>) {
 
 /// Narrates what is missing. `Ok(true)` once a full pass is through; a sentence
 /// the service rejects is left to the fast voice rather than retried forever.
-async fn narrate_book(state: &Arc<AppState>, book: i64) -> anyhow::Result<bool> {
+async fn narrate_book(state: &Arc<AppState>, book: &BookKey) -> anyhow::Result<bool> {
     let (sentences, from) = {
         let store = state.store.lock().unwrap();
         (store.speakable(book)?, store.progress(book)?.map(|p| p.seq).unwrap_or(0))

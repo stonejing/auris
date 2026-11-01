@@ -6,13 +6,13 @@ const LANG_LABEL: Record<Lang, string> = { zh: "中文", en: "English", ja: "日
 
 export function SettingsPanel({
   settings,
-  bookId,
+  bookKey,
   onChange,
   onClose,
 }: {
   settings: SettingsView;
   /** The open book, for its whole-book narration. */
-  bookId?: number;
+  bookKey?: string;
   onChange: (patch: Partial<SettingsView["settings"]>) => void;
   onClose: () => void;
 }) {
@@ -55,12 +55,12 @@ export function SettingsPanel({
           onChange={(e) => onChange({ rate: Number(e.target.value) })}
         />
       </label>
-      <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，连不上时自动改用 Windows 自带语音。</p>
+      <p className="muted small">每句话按其语言自动选择声音。声音由本机的 Lark 语音服务提供，Edge 语音需要联网。</p>
       <label className="check">
         <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
-        <span>优先播放精品朗读（本地 CosyVoice 预生成的音频）</span>
+        <span>优先播放精品朗读（Lark 用 CosyVoice 预生成的音频）</span>
       </label>
-      {bookId !== undefined && <Narration bookId={bookId} />}
+      {bookKey !== undefined && <Narration bookKey={bookKey} />}
     </div>
   );
 }
@@ -72,28 +72,28 @@ function duration(secs: number): string {
 }
 
 /** Queue state and progress of this book's narration; polls while open. */
-function Narration({ bookId }: { bookId: number }) {
+function Narration({ bookKey }: { bookKey: string }) {
   const [state, setState] = useState<Pregen | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
-    const load = () => api.pregen(bookId).then((p) => alive && setState(p), (e: Error) => alive && setError(e.message));
+    const load = () => api.pregen(bookKey).then((p) => alive && setState(p), (e: Error) => alive && setError(e.message));
     void load();
     const timer = window.setInterval(load, 5000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [bookId]);
+  }, [bookKey]);
 
   const toggle = async () => {
     if (!state) return;
     setBusy(true);
     setError(null);
     try {
-      setState(await (state.queued ? api.stopPregen(bookId) : api.startPregen(bookId)));
+      setState(await (state.queued ? api.stopPregen(bookKey) : api.startPregen(bookKey)));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -107,7 +107,7 @@ function Narration({ bookId }: { bookId: number }) {
   let status: string;
   if (complete) status = "整本已生成";
   else if (!state.queued) status = state.done > 0 ? "已暂停" : "未生成";
-  else if (state.online === false) status = "CosyVoice 服务未运行，启动后自动继续";
+  else if (state.online === false) status = "Lark 语音服务未运行，启动后自动继续";
   else if (state.done_at) status = `已完成，${state.total - state.done} 句未能生成（用快速语音）`;
   else if (state.active) status = state.eta_secs != null ? `生成中，剩余${duration(state.eta_secs)}` : "生成中";
   else status = "排队中";

@@ -10,3 +10,11 @@ edition = "2024"
 codegen-units = 1
 lto = true
 strip = true
+
+# Unoptimized HTML parsing, regexes and SQLite made a big book take ~13 s to
+# import in `cargo run` / `tauri dev`; optimized they take about 2 s.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.auris-core]
+opt-level = 2

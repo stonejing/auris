@@ -9,10 +9,10 @@ dirs = "7.0.0"
 ego-tree = "0.11.1"
 encoding_rs = "0.8.44"
 hex = "0.4.3"
-msedge-tts = "0.4.1"
+lindera = { version = "6.2.0", default-features = false, features = ["embed-ipadic"] }
 percent-encoding = "2.3.2"
 regex = "1.13.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 roxmltree = "0.21.2"
 rusqlite = { version = "0.41.1", features = ["bundled", "serde_json"] }
 scraper = "0.29.0"
@@ -23,5 +23,3 @@ tokio = { version = "1.54.1", features = ["sync", "time", "macros", "rt-multi-th
 tracing = "0.1.44"
 zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 
-[target."cfg(windows)".dependencies]
-windows = { version = "0.62.2", features = ["Media_SpeechSynthesis", "Storage_Streams", "Foundation", "Foundation_Collections", "Media_Core"] }

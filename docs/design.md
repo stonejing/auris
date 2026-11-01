@@ -100,13 +100,14 @@ Cargo workspace：`crates/core`（calibre/epub/clean/tts/store）、`crates/serv
 
 声音 id 格式为 `<provider>:<name>`。每句话按检测到的语言选用对应语言的声音；语速由播放器调节（`playbackRate`），所以改语速不需要重新合成。
 
+Auris 自己不带语音引擎，全部通过本机共享的语音服务 [Lark](../../lark)（`D:\Code\project\lark`，默认 `http://127.0.0.1:9233`，可在设置页或 `AURIS_LARK_URL` 改）合成，再存进本地音频缓存：
+
 | Provider | 用途 |
 |---|---|
-| **Windows 内置语音**（默认，`win:`） | 离线、免费、零配置。中文 Huihui / Kangkang / Yaoyao，英文 David / Mark / Zira，日文 Haruka 等。音质一般 |
-| **Azure AI Speech**（`azure:`，推荐） | 官方 REST 接口，设置 `AURIS_AZURE_KEY` + `AURIS_AZURE_REGION` 后启用。神经语音，中英混读自然（`*MultilingualNeural`）。免费档每月 50 万字符 |
-| 本地神经模型（Kokoro / CosyVoice） | 离线高音质备选，M4 |
+| **Edge**（默认，`edge:`） | 快速语音，边听边生成：Lark 的 `POST /edge`，要联网。返回 MP3 |
+| **CosyVoice**（`cosy:`） | 精品朗读：Lark 的 `POST /tts`，在显卡上排队，比实时慢，所以在后台按整本书预先生成，播放时有就用。返回 WAV |
 
-> 原计划默认用 Edge “大声朗读”接口。它是浏览器专用的非公开接口，现在要求一个只有 Edge 浏览器才会生成的校验令牌；绕过这个令牌等于规避微软的访问控制，所以没有采用。
+Lark 没启动时，播放和试听会报“连不上 Lark 语音服务……请先启动 Lark”，后台预生成暂停并每 30 秒重试。
 
 ## 6. 联动设计：API 是底座，MCP 是 API 的一个面
 
@@ -162,10 +163,10 @@ Cargo workspace：`crates/core`（calibre/epub/clean/tts/store）、`crates/serv
 
 | 阶段 | 内容 |
 |---|---|
-| **M1 能听** ✅ | Calibre 书目浏览 → EPUB 导入（MOBI/AZW3 自动转换）→ 清洗 1–7（含重复行检测）→ Windows / Azure TTS → 播放器（句子高亮、点句播放、语速、进度记忆、预生成、媒体键） |
+| **M1 能听** ✅ | Calibre 书目浏览 → EPUB 导入（MOBI/AZW3 自动转换）→ 清洗 1–7（含重复行检测）→ TTS → 播放器（句子高亮、点句播放、语速、进度记忆、预生成、媒体键） |
 | **M2 好听** | 逐词高亮、重复行检测、读音覆盖编辑器、MOBI/AZW3 自动转换、托盘与媒体键、局域网手机访问 |
 | **M3 联动** | 划词翻译、推送 retroword、`/passages` 回跳、全文检索、MCP 服务 |
-| **M4 增强** | LLM 疑难段落改写、Azure 和本地 TTS、导出 MP3 有声书（带章节） |
+| **M4 增强** | LLM 疑难段落改写、导出 MP3 有声书（带章节） |
 
 ## 8. 待确认
 

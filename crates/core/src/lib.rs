@@ -2,6 +2,8 @@ pub mod calibre;
 pub mod clean;
 pub mod config;
 pub mod epub;
+pub mod furigana;
+pub mod happypath;
 pub mod import;
 pub mod store;
 pub mod translate;

@@ -1,16 +1,17 @@
 //! The settings page: `config.json`, connection checks, caches.
 //!
-//! Translation settings apply immediately; everything the server is built
-//! around at startup (library, voices, network) applies after a restart, and
-//! the page says so.
+//! Libraries and translation settings apply immediately; everything the
+//! server is built around at startup (voices, network) applies after a
+//! restart, and the page says so.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use auris_core::clean::Lang;
-use auris_core::config::{self, Config};
+use auris_core::config::{self, Config, LibraryConfig};
+use auris_core::happypath::HappyPath;
 use auris_core::translate::Gemini;
 use auris_core::tts;
 use axum::Json;
@@ -56,19 +57,29 @@ fn dir_stats(dir: &Path, exts: &[&str]) -> DirStats {
 }
 
 #[derive(Serialize)]
-pub struct ConfigView {
-    library: String,
-    library_ok: bool,
+pub struct LibraryView {
+    id: String,
+    name: String,
+    path: String,
+    /// `metadata.db` is there.
+    ok: bool,
     books: usize,
     importable: usize,
+}
+
+#[derive(Serialize)]
+pub struct ConfigView {
+    libraries: Vec<LibraryView>,
     calibre_dir: Option<String>,
     gemini: Secret,
     gemini_model: String,
-    azure: Secret,
-    azure_region: String,
-    cosy_url: String,
-    cosy_voice: String,
-    cosy_style: String,
+    lark_url: String,
+    narrator_voice: String,
+    narrator_style: String,
+    happypath: Secret,
+    happypath_url: String,
+    /// Lookups waiting to be resent to Happy Path.
+    happypath_pending: i64,
     lan: bool,
     port: u16,
     /// Addresses a phone on the same network can open (when `lan` is on and applied).
@@ -86,12 +97,9 @@ pub struct ConfigView {
 
 /// Whether anything the server was started with differs from `config.json` now.
 fn differs_from_running(running: &Config, saved: &Config) -> bool {
-    let azure = |c: &Config| c.azure.as_ref().map(|a| (a.key.clone(), a.region.clone()));
-    let cosy = |c: &Config| (c.cosyvoice.url.clone(), c.cosyvoice.voice.clone(), c.cosyvoice.style.clone());
-    running.library != saved.library
-        || running.calibre_dir != saved.calibre_dir
-        || azure(running) != azure(saved)
-        || cosy(running) != cosy(saved)
+    let lark = |c: &Config| (c.lark.url.clone(), c.lark.voice.clone(), c.lark.style.clone());
+    running.calibre_dir != saved.calibre_dir
+        || lark(running) != lark(saved)
         || running.bind != saved.bind
         || running.port != saved.port
 }
@@ -103,33 +111,53 @@ fn lan_ip() -> Option<IpAddr> {
     sock.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
 }
 
+/// The libraries as Auris runs them, with how many books each has.
+fn library_views(s: &AppState, cfgs: &[LibraryConfig]) -> Vec<LibraryView> {
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    let books = s.books().unwrap_or_default();
+    for b in books.iter() {
+        let c = counts.entry(b.lib.as_str()).or_default();
+        c.0 += 1;
+        c.1 += usize::from(auris_core::import::can_import(b));
+    }
+    cfgs.iter()
+        .map(|c| {
+            let (books, importable) = counts.get(c.id.as_str()).copied().unwrap_or_default();
+            LibraryView {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                path: c.path.display().to_string(),
+                ok: c.path.join("metadata.db").is_file(),
+                books,
+                importable,
+            }
+        })
+        .collect()
+}
+
 fn view(s: &AppState) -> Result<ConfigView, ApiError> {
     let saved = Config::from_env()?;
-    let library_ok = saved.library.join("metadata.db").is_file();
-    let (books, importable) = match s.books() {
-        Ok(b) => (b.len(), b.iter().filter(|b| auris_core::import::can_import(b)).count()),
-        Err(_) => (0, 0),
-    };
     let lan = !saved.bind.is_loopback();
     let lan_urls = if !s.cfg.bind.is_loopback() {
         lan_ip().map(|ip| vec![format!("http://{ip}:{}/", s.cfg.port)]).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let translations = s.store.lock().unwrap().translation_count()?;
+    let (translations, happypath_pending) = {
+        let store = s.store.lock().unwrap();
+        (store.translation_count()?, store.hp_pending_count()?)
+    };
     Ok(ConfigView {
-        library: saved.library.display().to_string(),
-        library_ok,
-        books,
-        importable,
+        libraries: library_views(s, &saved.libraries),
         calibre_dir: saved.calibre_dir.as_ref().map(|p| p.display().to_string()),
         gemini: secret(saved.gemini.as_ref().map(|g| g.key.as_str())),
         gemini_model: saved.gemini.as_ref().map(|g| g.model.clone()).unwrap_or_else(|| "gemini-3.1-flash-lite".into()),
-        azure: secret(saved.azure.as_ref().map(|a| a.key.as_str())),
-        azure_region: saved.azure.as_ref().map(|a| a.region.clone()).unwrap_or_default(),
-        cosy_url: saved.cosyvoice.url.clone(),
-        cosy_voice: saved.cosyvoice.voice.clone(),
-        cosy_style: saved.cosyvoice.style.clone(),
+        lark_url: saved.lark.url.clone(),
+        narrator_voice: saved.lark.voice.clone(),
+        narrator_style: saved.lark.style.clone(),
+        happypath: secret(saved.happypath.as_ref().map(|h| h.key.as_str())),
+        happypath_url: saved.happypath.as_ref().map(|h| h.url.clone()).unwrap_or_default(),
+        happypath_pending,
         lan,
         port: saved.port,
         lan_urls,
@@ -151,16 +179,14 @@ pub async fn get_config(State(s): S) -> ApiResult<ConfigView> {
 /// A key: a new value replaces the old one, `""` removes the whole section, absent keeps it.
 #[derive(Deserialize)]
 pub struct ConfigPatch {
-    /// `""` goes back to the library Calibre itself uses.
-    library: Option<String>,
     calibre_dir: Option<String>,
     gemini_key: Option<String>,
     gemini_model: Option<String>,
-    azure_key: Option<String>,
-    azure_region: Option<String>,
-    cosy_url: Option<String>,
-    cosy_voice: Option<String>,
-    cosy_style: Option<String>,
+    lark_url: Option<String>,
+    narrator_voice: Option<String>,
+    narrator_style: Option<String>,
+    happypath_key: Option<String>,
+    happypath_url: Option<String>,
     lan: Option<bool>,
     port: Option<u16>,
 }
@@ -181,7 +207,7 @@ fn set_path(json: &mut Map<String, Value>, key: &str, value: &str) {
     }
 }
 
-/// A section that needs a key (gemini, azure): `""` as the key drops the section.
+/// A section that needs a key (gemini, happypath): `""` as the key drops the section.
 fn set_secret_section(json: &mut Map<String, Value>, name: &str, key: Option<&str>, fields: &[(&str, Option<&String>)]) {
     if key.is_some_and(|k| k.trim().is_empty()) {
         json.remove(name);
@@ -206,12 +232,6 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
     let data_dir = s.cfg.data_dir.clone();
     let mut json = config::read_file(&data_dir)?;
 
-    if let Some(lib) = &p.library {
-        if !lib.trim().is_empty() && !Path::new(lib.trim()).join("metadata.db").is_file() {
-            return Err(ApiError::unprocessable("这个文件夹里没有 metadata.db，不是 Calibre 书库"));
-        }
-        set_path(&mut json, "library", lib);
-    }
     if let Some(dir) = &p.calibre_dir {
         let exe = if cfg!(windows) { "ebook-convert.exe" } else { "ebook-convert" };
         if !dir.trim().is_empty() && !Path::new(dir.trim()).join(exe).is_file() {
@@ -220,15 +240,33 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
         set_path(&mut json, "calibre_dir", dir);
     }
     set_secret_section(&mut json, "gemini", p.gemini_key.as_deref(), &[("model", p.gemini_model.as_ref())]);
-    if let Some(region) = &p.azure_region {
-        if p.azure_key.as_deref().is_some_and(|k| !k.trim().is_empty()) && region.trim().is_empty() {
-            return Err(ApiError::unprocessable("Azure 需要填写区域（例如 eastasia）"));
+    if let Some(url) = &p.happypath_url {
+        let has_key = p.happypath_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        if has_key && !(url.trim().starts_with("http://") || url.trim().starts_with("https://")) {
+            return Err(ApiError::unprocessable("Happy Path 地址要以 http:// 或 https:// 开头"));
         }
     }
-    set_secret_section(&mut json, "azure", p.azure_key.as_deref(), &[("region", p.azure_region.as_ref())]);
-    if p.cosy_url.is_some() || p.cosy_voice.is_some() || p.cosy_style.is_some() {
-        let sec = section(&mut json, "cosyvoice");
-        for (field, value) in [("url", &p.cosy_url), ("voice", &p.cosy_voice), ("style", &p.cosy_style)] {
+    if p.happypath_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+        && p.happypath_url.as_deref().is_none_or(|u| u.trim().is_empty())
+        && json.get("happypath").and_then(|v| v.get("url")).is_none()
+    {
+        return Err(ApiError::unprocessable("请同时填写 Happy Path 的地址"));
+    }
+    set_secret_section(&mut json, "happypath", p.happypath_key.as_deref(), &[("url", p.happypath_url.as_ref())]);
+    if let Some(url) = p.lark_url.as_deref().map(str::trim) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ApiError::unprocessable("Lark 地址要以 http:// 或 https:// 开头，默认是 http://127.0.0.1:9233"));
+        }
+    }
+    if p.lark_url.is_some() || p.narrator_voice.is_some() || p.narrator_style.is_some() {
+        // Older versions called this section `cosyvoice`.
+        if !json.contains_key("lark") {
+            if let Some(old) = json.remove("cosyvoice") {
+                json.insert("lark".into(), old);
+            }
+        }
+        let sec = section(&mut json, "lark");
+        for (field, value) in [("url", &p.lark_url), ("voice", &p.narrator_voice), ("style", &p.narrator_style)] {
             if let Some(v) = value {
                 // The style may legitimately be empty (the voice clip's own manner).
                 sec.insert(field.into(), Value::String(v.trim().into()));
@@ -261,6 +299,9 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
     };
     // Translation applies immediately.
     *s.gemini.write().unwrap() = saved.gemini.map(|g| Arc::new(Gemini::new(g)));
+    // So does Happy Path.
+    *s.happypath.write().unwrap() = saved.happypath.map(|h| Arc::new(HappyPath::new(h)));
+    s.hp_marks.lock().unwrap().clear();
     Ok(Json(view(&s)?))
 }
 
@@ -284,13 +325,30 @@ pub async fn test_service(UrlPath(what): UrlPath<String>) -> ApiResult<TestResul
                     .map(|t| format!("{model} 可用：good morning → {}", t.translation))
             }
         },
-        "azure" => match cfg.azure {
-            None => Err(anyhow::anyhow!("还没有填写 Azure 密钥")),
-            Some(a) => tts::test_azure(&a).await.map(|_| format!("Azure Speech（{}）可用", a.region)),
+        "happypath" => match cfg.happypath {
+            None => Err(anyhow::anyhow!("还没有填写 Happy Path 地址和密钥")),
+            Some(h) => {
+                let hp = HappyPath::new(h);
+                match hp.health().await {
+                    Err(e) => Err(e),
+                    // An authenticated call that records nothing checks the key too.
+                    Ok(()) => hp.lexicon_status("en", &["hello".to_string()]).await.map(|r| {
+                        let level = &r["level"];
+                        match level["label"].as_str() {
+                            // Until the placement test or some reviews, the level is Happy Path's default guess.
+                            Some(label) if level["observations"].as_i64().unwrap_or(0) > 0 => {
+                                format!("Happy Path 在线，密钥有效。英语水平：{label}")
+                            }
+                            Some(label) => format!("Happy Path 在线，密钥有效。英语水平暂按{label}估计，做过分级测试或复习后会更准"),
+                            None => "Happy Path 在线，密钥有效".to_string(),
+                        }
+                    }),
+                }
+            }
         },
-        "cosyvoice" => tts::test_cosy(&cfg.cosyvoice)
+        "lark" => tts::test_lark(&cfg.lark)
             .await
-            .map(|voices| format!("服务在线，可用声音：{}", voices.join("、"))),
+            .map(|voices| format!("Lark 在线，精品朗读可用声音：{}", voices.join("、"))),
         _ => return Err(ApiError::not_found("unknown service")),
     };
     Ok(Json(match result {
@@ -341,10 +399,11 @@ pub async fn clear_audio(State(s): S) -> ApiResult<Cleared> {
             else {
                 continue;
             };
-            if !matches!(ext, "mp3" | "wav" | "part") {
+            if !matches!(ext, "mp3" | "wav" | "part" | "json") {
                 continue;
             }
-            if keep.contains(stem) {
+            // `<key>.words.json` holds a clip's word timings and goes with it.
+            if keep.contains(stem.trim_end_matches(".words")) {
                 c.kept += 1;
                 continue;
             }
@@ -365,7 +424,7 @@ fn narration_keys(s: &AppState) -> anyhow::Result<HashSet<String>> {
     let narrator = s.tts.narrator();
     let mut keys = HashSet::new();
     for p in store.pregen_queue()? {
-        for text in store.spoken_texts(p.book)? {
+        for text in store.spoken_texts(&p.book)? {
             keys.insert(s.tts.key(&text, &narrator));
         }
     }
@@ -395,4 +454,129 @@ pub async fn rescan(State(s): S) -> Result<StatusCode, ApiError> {
     *s.books.lock().unwrap() = None;
     s.books()?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct LibrariesView {
+    libraries: Vec<LibraryView>,
+    /// `AURIS_LIBRARY` is set, so the saved list is not the one in use.
+    overridden: bool,
+}
+
+pub async fn list_libraries(State(s): S) -> ApiResult<LibrariesView> {
+    Ok(Json(libraries_view(&s)?))
+}
+
+fn libraries_view(s: &AppState) -> Result<LibrariesView, ApiError> {
+    let running = Config::from_env()?.libraries;
+    Ok(LibrariesView { libraries: library_views(s, &running), overridden: std::env::var_os("AURIS_LIBRARY").is_some() })
+}
+
+/// A Calibre library folder, checked.
+fn library_path(path: &str) -> Result<PathBuf, ApiError> {
+    let path = PathBuf::from(path.trim().trim_matches('"'));
+    if !path.join("metadata.db").is_file() {
+        return Err(ApiError::unprocessable("这个文件夹里没有 metadata.db，不是 Calibre 书库"));
+    }
+    Ok(path)
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Libraries taken out of Auris, kept in `config.json` so that adding the same
+/// folder back reuses its id, and with it its progress and notes.
+const REMOVED: &str = "removed_libraries";
+
+fn removed_libraries(json: &Map<String, Value>) -> Vec<LibraryConfig> {
+    json.get(REMOVED).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+/// Writes the libraries to `config.json` (dropping the legacy single
+/// `library`) and reopens them, so the change shows at once.
+fn save_libraries(s: &AppState, libs: &[LibraryConfig], removed: Option<LibraryConfig>) -> Result<LibrariesView, ApiError> {
+    let mut json = config::read_file(&s.cfg.data_dir)?;
+    json.remove("library");
+    json.insert("libraries".into(), serde_json::to_value(libs)?);
+    let mut gone = removed_libraries(&json);
+    gone.extend(removed);
+    gone.retain(|g| !libs.iter().any(|l| l.id == g.id || same_folder(&l.path, &g.path)));
+    if gone.is_empty() {
+        json.remove(REMOVED);
+    } else {
+        json.insert(REMOVED.into(), serde_json::to_value(gone)?);
+    }
+    config::write_file(&s.cfg.data_dir, &json)?;
+    s.set_libraries(&Config::from_env()?.libraries);
+    libraries_view(s)
+}
+
+#[derive(Deserialize)]
+pub struct NewLibrary {
+    path: String,
+    #[serde(default)]
+    name: String,
+}
+
+pub async fn add_library(State(s): S, Json(b): Json<NewLibrary>) -> ApiResult<LibrariesView> {
+    let path = library_path(&b.path)?;
+    let mut libs = config::saved_libraries(&s.cfg.data_dir)?;
+    if let Some(dup) = libs.iter().find(|l| same_folder(&l.path, &path)) {
+        return Err(ApiError::unprocessable(format!("这个书库已经添加过了（{}）", dup.name)));
+    }
+    let name = match b.name.trim() {
+        "" => config::folder_name(&path),
+        n => n.to_string(),
+    };
+    let earlier = removed_libraries(&config::read_file(&s.cfg.data_dir)?)
+        .into_iter()
+        .find(|g| same_folder(&g.path, &path) && !libs.iter().any(|l| l.id == g.id));
+    let id = match earlier {
+        Some(g) => g.id,
+        None => config::new_library_id(&name, &libs),
+    };
+    libs.push(LibraryConfig { id, name, path });
+    Ok(Json(save_libraries(&s, &libs, None)?))
+}
+
+#[derive(Deserialize)]
+pub struct LibraryEdit {
+    name: Option<String>,
+    path: Option<String>,
+}
+
+/// Renames a library or points it at a moved folder; its books keep their
+/// progress and notes as long as Calibre's ids stay the same.
+pub async fn edit_library(State(s): S, UrlPath(id): UrlPath<String>, Json(b): Json<LibraryEdit>) -> ApiResult<LibrariesView> {
+    let mut libs = config::saved_libraries(&s.cfg.data_dir)?;
+    let path = b.path.as_deref().map(library_path).transpose()?;
+    if let Some(p) = &path {
+        if let Some(dup) = libs.iter().find(|l| l.id != id && same_folder(&l.path, p)) {
+            return Err(ApiError::unprocessable(format!("这个文件夹已经是另一个书库了（{}）", dup.name)));
+        }
+    }
+    let lib = libs.iter_mut().find(|l| l.id == id).ok_or_else(|| ApiError::not_found("library not found"))?;
+    if let Some(name) = b.name.as_deref().map(str::trim) {
+        if name.is_empty() {
+            return Err(ApiError::unprocessable("书库名称不能为空"));
+        }
+        lib.name = name.to_string();
+    }
+    if let Some(p) = path {
+        lib.path = p;
+    }
+    Ok(Json(save_libraries(&s, &libs, None)?))
+}
+
+/// Takes a library out of Auris. Its progress and notes stay in the database,
+/// and come back if the same folder is added again.
+pub async fn remove_library(State(s): S, UrlPath(id): UrlPath<String>) -> ApiResult<LibrariesView> {
+    let mut libs = config::saved_libraries(&s.cfg.data_dir)?;
+    let idx = libs.iter().position(|l| l.id == id).ok_or_else(|| ApiError::not_found("library not found"))?;
+    let removed = libs.remove(idx);
+    Ok(Json(save_libraries(&s, &libs, Some(removed))?))
 }

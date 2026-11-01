@@ -2,15 +2,16 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::happypath::HappyPathConfig;
 use crate::translate::GeminiConfig;
-use crate::tts::{AzureConfig, CosyConfig};
+use crate::tts::LarkConfig;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Calibre library folder (the one holding `metadata.db`).
-    pub library: PathBuf,
+    /// Calibre libraries, in the order the user added them.
+    pub libraries: Vec<LibraryConfig>,
     /// Auris's own database: `%APPDATA%\auris`.
     pub data_dir: PathBuf,
     /// Audio and converted books: `%LOCALAPPDATA%\auris`.
@@ -19,23 +20,67 @@ pub struct Config {
     pub calibre_dir: Option<PathBuf>,
     pub bind: IpAddr,
     pub port: u16,
-    pub azure: Option<AzureConfig>,
     pub gemini: Option<GeminiConfig>,
-    /// The local CosyVoice service that narrates books in the background.
-    pub cosyvoice: CosyConfig,
+    /// Lark, the local speech service that speaks every voice.
+    pub lark: LarkConfig,
+    /// Happy Path, where looked-up words go for review.
+    pub happypath: Option<HappyPathConfig>,
+}
+
+/// The id of the library from before Auris knew more than one; data saved
+/// back then belongs to it.
+pub const MAIN_LIBRARY: &str = "main";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryConfig {
+    /// Stable and URL-safe (`[a-z0-9-]`); progress and notes are keyed by it.
+    pub id: String,
+    pub name: String,
+    /// The folder holding `metadata.db`.
+    pub path: PathBuf,
+}
+
+impl LibraryConfig {
+    pub fn main(path: PathBuf) -> Self {
+        Self { id: MAIN_LIBRARY.into(), name: folder_name(&path), path }
+    }
+}
+
+/// A library's default display name: its folder's name.
+pub fn folder_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Calibre 书库".into())
+}
+
+/// An id for a new library, from its name, that none of `taken` has.
+pub fn new_library_id(name: &str, taken: &[LibraryConfig]) -> String {
+    let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let mut base = slug.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    base.truncate(24);
+    let base = match base.trim_matches('-') {
+        "" => "lib".to_string(),
+        b => b.to_string(),
+    };
+    let free = |id: &str| !taken.iter().any(|l| l.id == id);
+    if free(&base) {
+        return base;
+    }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| free(id)).unwrap()
 }
 
 /// `%APPDATA%\auris\config.json`. Secrets live here, never in the repository.
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
+    #[serde(default)]
+    libraries: Vec<LibraryConfig>,
+    /// The single library of older versions; read, never written.
     library: Option<PathBuf>,
     calibre_dir: Option<PathBuf>,
-    azure: Option<AzureConfig>,
     gemini: Option<GeminiConfig>,
-    #[serde(default)]
-    cosyvoice: CosyConfig,
+    #[serde(default, alias = "cosyvoice")]
+    lark: LarkConfig,
     bind: Option<IpAddr>,
     port: Option<u16>,
+    happypath: Option<HappyPathConfig>,
 }
 
 impl FileConfig {
@@ -44,6 +89,21 @@ impl FileConfig {
         serde_json::from_value(serde_json::Value::Object(json))
             .with_context(|| format!("parse {}", config_path(dir).display()))
     }
+
+    /// The libraries as saved. A legacy single `library`, or none at all (the
+    /// one Calibre itself uses), becomes the main library.
+    fn libraries(&self) -> Vec<LibraryConfig> {
+        if !self.libraries.is_empty() {
+            return self.libraries.clone();
+        }
+        self.library.clone().or_else(calibre_library).map(LibraryConfig::main).into_iter().collect()
+    }
+}
+
+/// The libraries `config.json` names, without environment overrides; what the
+/// settings page edits and writes back.
+pub fn saved_libraries(data_dir: &Path) -> Result<Vec<LibraryConfig>> {
+    Ok(FileConfig::load(data_dir)?.libraries())
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -73,16 +133,25 @@ pub fn write_file(data_dir: &Path, json: &serde_json::Map<String, serde_json::Va
 pub const DEFAULT_PORT: u16 = 7341;
 
 impl Config {
-    /// Reads `config.json`, then applies environment overrides: `AURIS_LIBRARY`,
-    /// `AURIS_CALIBRE_DIR`, `AURIS_BIND`, `AURIS_PORT`, `AURIS_AZURE_KEY` +
-    /// `AURIS_AZURE_REGION`, `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`, `AURIS_COSYVOICE_URL`.
+    /// Reads `config.json`, then applies environment overrides: `AURIS_LIBRARY`
+    /// (replaces the libraries with that one),
+    /// `AURIS_CALIBRE_DIR`, `AURIS_BIND`, `AURIS_PORT`,
+    /// `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`, `AURIS_LARK_URL`,
+    /// `AURIS_HAPPYPATH_URL` + `AURIS_HAPPYPATH_KEY`. `AURIS_DATA_DIR` and
+    /// `AURIS_CACHE_DIR` move Auris's own folders, e.g. to try it on a copy.
     pub fn from_env() -> Result<Self> {
-        let data_dir = dirs::config_dir().context("no %APPDATA%")?.join("auris");
-        let cache_dir = dirs::cache_dir().context("no %LOCALAPPDATA%")?.join("auris");
+        let data_dir = match std::env::var_os("AURIS_DATA_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => dirs::config_dir().context("no %APPDATA%")?.join("auris"),
+        };
+        let cache_dir = match std::env::var_os("AURIS_CACHE_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => dirs::cache_dir().context("no %LOCALAPPDATA%")?.join("auris"),
+        };
         let file = FileConfig::load(&data_dir)?;
-        let library = match std::env::var_os("AURIS_LIBRARY").map(PathBuf::from).or(file.library) {
-            Some(p) => p,
-            None => calibre_library().context("set AURIS_LIBRARY to your Calibre library folder")?,
+        let libraries = match std::env::var_os("AURIS_LIBRARY") {
+            Some(p) => vec![LibraryConfig::main(PathBuf::from(p))],
+            None => file.libraries(),
         };
         let calibre_dir =
             std::env::var_os("AURIS_CALIBRE_DIR").map(PathBuf::from).or(file.calibre_dir).or_else(find_calibre);
@@ -92,13 +161,13 @@ impl Config {
             .or(file.bind)
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let port = std::env::var("AURIS_PORT").ok().and_then(|s| s.parse().ok()).or(file.port).unwrap_or(DEFAULT_PORT);
-        let azure = AzureConfig::from_env().or(file.azure);
         let gemini = GeminiConfig::from_env().or(file.gemini);
-        let mut cosyvoice = file.cosyvoice;
-        if let Ok(url) = std::env::var("AURIS_COSYVOICE_URL") {
-            cosyvoice.url = url;
+        let mut lark = file.lark;
+        if let Ok(url) = std::env::var("AURIS_LARK_URL") {
+            lark.url = url;
         }
-        Ok(Self { library, data_dir, cache_dir, calibre_dir, bind, port, azure, gemini, cosyvoice })
+        let happypath = HappyPathConfig::from_env().or(file.happypath);
+        Ok(Self { libraries, data_dir, cache_dir, calibre_dir, bind, port, gemini, lark, happypath })
     }
 }
 
@@ -116,4 +185,18 @@ fn find_calibre() -> Option<PathBuf> {
         [r"C:\Program Files\Calibre2", r"C:\Program Files (x86)\Calibre2", r"D:\Programs\Calibre2"].map(PathBuf::from),
     );
     candidates.into_iter().find(|d| d.join(exe).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_ids() {
+        let lib = |id: &str| LibraryConfig { id: id.into(), name: String::new(), path: PathBuf::new() };
+        assert_eq!(new_library_id("English Books", &[]), "english-books");
+        assert_eq!(new_library_id("英文书库", &[]), "lib");
+        assert_eq!(new_library_id("英文书库", &[lib("lib")]), "lib-2");
+        assert_eq!(new_library_id("Main", &[lib("main")]), "main-2");
+    }
 }

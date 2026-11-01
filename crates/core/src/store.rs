@@ -6,6 +6,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::calibre::BookKey;
 use crate::clean::{self, Lang};
 use crate::epub::BlockKind;
 
@@ -42,7 +43,7 @@ pub struct Source {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {
-    pub book: i64,
+    pub book: BookKey,
     pub seq: i64,
     pub chapter: i64,
     pub total: i64,
@@ -55,7 +56,7 @@ pub struct Progress {
 #[derive(Debug, Clone, Serialize)]
 pub struct Note {
     pub id: i64,
-    pub book: i64,
+    pub book: BookKey,
     pub seq: i64,
     pub quote: String,
     pub note: String,
@@ -83,35 +84,82 @@ impl Default for Settings {
 /// narrated (and cleared again if a re-import brings new text).
 #[derive(Debug, Clone, Serialize)]
 pub struct Pregen {
-    pub book: i64,
+    pub book: BookKey,
     pub added_at: String,
     pub done_at: Option<String>,
 }
 
+/// Books are keyed by (library, Calibre id); see [`BookKey`].
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS imports(
-  book INTEGER PRIMARY KEY, title TEXT NOT NULL, lang TEXT NOT NULL,
+  lib TEXT NOT NULL, book INTEGER NOT NULL, title TEXT NOT NULL, lang TEXT NOT NULL,
   source TEXT NOT NULL, source_size INTEGER NOT NULL, source_mtime INTEGER NOT NULL,
-  cleaner INTEGER NOT NULL, total INTEGER NOT NULL, imported_at TEXT NOT NULL);
+  cleaner INTEGER NOT NULL, total INTEGER NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY(lib, book));
 CREATE TABLE IF NOT EXISTS chapters(
-  book INTEGER NOT NULL, idx INTEGER NOT NULL, title TEXT NOT NULL,
-  first_seq INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(book, idx)) WITHOUT ROWID;
+  lib TEXT NOT NULL, book INTEGER NOT NULL, idx INTEGER NOT NULL, title TEXT NOT NULL,
+  first_seq INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(lib, book, idx)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS segments(
-  book INTEGER NOT NULL, seq INTEGER NOT NULL, chapter INTEGER NOT NULL, para INTEGER NOT NULL,
+  lib TEXT NOT NULL, book INTEGER NOT NULL, seq INTEGER NOT NULL, chapter INTEGER NOT NULL, para INTEGER NOT NULL,
   kind TEXT NOT NULL, raw TEXT NOT NULL, tts TEXT NOT NULL, lang TEXT NOT NULL, line_end INTEGER NOT NULL,
-  PRIMARY KEY(book, seq)) WITHOUT ROWID;
+  PRIMARY KEY(lib, book, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS progress(
-  book INTEGER PRIMARY KEY, seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
+  lib TEXT NOT NULL, book INTEGER NOT NULL, seq INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(lib, book));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, book INTEGER NOT NULL, seq INTEGER NOT NULL,
+  quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, lib TEXT NOT NULL DEFAULT 'main');
+CREATE INDEX IF NOT EXISTS notes_lib_book ON notes(lib, book, seq);
+CREATE TABLE IF NOT EXISTS translations(
+  key TEXT PRIMARY KEY, book INTEGER, seq INTEGER, text TEXT NOT NULL,
+  result TEXT NOT NULL, created_at TEXT NOT NULL, lib TEXT);
+CREATE TABLE IF NOT EXISTS hp_pending(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, signal TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pregen(
+  lib TEXT NOT NULL, book INTEGER NOT NULL, added_at TEXT NOT NULL, done_at TEXT, PRIMARY KEY(lib, book));
+";
+
+/// `PRAGMA user_version` once books are keyed by library.
+const VERSION: i64 = 1;
+
+/// The tables of version 0, when there was one library, that not every old
+/// database has yet; created first so the migration can rely on them.
+const SCHEMA_V0: &str = "
+CREATE TABLE IF NOT EXISTS progress(book INTEGER PRIMARY KEY, seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, book INTEGER NOT NULL, seq INTEGER NOT NULL,
   quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS notes_book ON notes(book, seq);
 CREATE TABLE IF NOT EXISTS translations(
   key TEXT PRIMARY KEY, book INTEGER, seq INTEGER, text TEXT NOT NULL,
   result TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pregen(
-  book INTEGER PRIMARY KEY, added_at TEXT NOT NULL, done_at TEXT);
+CREATE TABLE IF NOT EXISTS pregen(book INTEGER PRIMARY KEY, added_at TEXT NOT NULL, done_at TEXT);
+";
+
+/// Version 0 → 1, part one: set the old tables aside. Everything saved so far
+/// belongs to the main library.
+const MIGRATE_V1: &str = "
+ALTER TABLE imports RENAME TO imports_v0;
+ALTER TABLE chapters RENAME TO chapters_v0;
+ALTER TABLE segments RENAME TO segments_v0;
+ALTER TABLE progress RENAME TO progress_v0;
+ALTER TABLE pregen RENAME TO pregen_v0;
+DROP INDEX IF EXISTS notes_book;
+ALTER TABLE notes ADD COLUMN lib TEXT NOT NULL DEFAULT 'main';
+ALTER TABLE translations ADD COLUMN lib TEXT;
+UPDATE translations SET lib = 'main' WHERE book IS NOT NULL;
+";
+
+/// Part two, once [`SCHEMA`] made the new tables: copy the rows over.
+const COPY_V1: &str = "
+INSERT INTO imports SELECT 'main', * FROM imports_v0;
+INSERT INTO chapters SELECT 'main', * FROM chapters_v0;
+INSERT INTO segments SELECT 'main', * FROM segments_v0;
+INSERT INTO progress SELECT 'main', * FROM progress_v0;
+INSERT INTO pregen SELECT 'main', * FROM pregen_v0;
+DROP TABLE imports_v0;
+DROP TABLE chapters_v0;
+DROP TABLE segments_v0;
+DROP TABLE progress_v0;
+DROP TABLE pregen_v0;
 ";
 
 fn now() -> String {
@@ -141,7 +189,11 @@ fn lang_of(s: &str) -> Lang {
 }
 
 fn kind_of(s: &str) -> BlockKind {
-    if s == "heading" { BlockKind::Heading } else { BlockKind::Para }
+    match s {
+        "heading" => BlockKind::Heading,
+        "image" => BlockKind::Image,
+        _ => BlockKind::Para,
+    }
 }
 
 impl Store {
@@ -152,53 +204,102 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let has_tables: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'imports')", [], |r| r.get(0))?;
+        if version == 0 && has_tables {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_V0)?;
+            tx.execute_batch(MIGRATE_V1)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(COPY_V1)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
+            tracing::info!("database migrated: existing books now belong to the main library");
+        }
         conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", VERSION)?;
         Ok(Self { conn })
     }
 
     /// The source an import was made from, if it is current for this cleaner version.
-    pub fn imported_source(&self, book: i64) -> Result<Option<Source>> {
+    pub fn imported_source(&self, book: &BookKey) -> Result<Option<Source>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT source, source_size, source_mtime FROM imports WHERE book = ?1 AND cleaner = ?2",
-                params![book, clean::VERSION],
+                "SELECT source, source_size, source_mtime FROM imports WHERE lib = ?1 AND book = ?2 AND cleaner = ?3",
+                params![book.lib, book.id, clean::VERSION],
                 |r| Ok(Source { path: r.get(0)?, size: r.get(1)?, mtime: r.get(2)? }),
             )
             .optional()?)
     }
 
-    pub fn save_import(&mut self, book: i64, title: &str, lang: Lang, source: &Source, chapters: &[clean::Chapter]) -> Result<()> {
+    pub fn save_import(&mut self, key: &BookKey, title: &str, lang: Lang, source: &Source, chapters: &[clean::Chapter]) -> Result<()> {
+        let (lib, book) = (&key.lib, key.id);
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM segments WHERE book = ?1", [book])?;
-        tx.execute("DELETE FROM chapters WHERE book = ?1", [book])?;
+        // A re-import may number sentences differently (images now take a
+        // place, say): remember the text that progress and notes point at.
+        // `(note id, or None for the reading position; old seq; its text)`.
+        let anchors: Vec<(Option<i64>, i64, String)> = tx
+            .prepare(
+                "SELECT NULL, p.seq, s.raw FROM progress p
+                   JOIN segments s ON s.lib = p.lib AND s.book = p.book AND s.seq = p.seq WHERE p.lib = ?1 AND p.book = ?2
+                 UNION ALL
+                 SELECT n.id, n.seq, s.raw FROM notes n
+                   JOIN segments s ON s.lib = n.lib AND s.book = n.book AND s.seq = n.seq WHERE n.lib = ?1 AND n.book = ?2",
+            )?
+            .query_map(params![lib, book], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM segments WHERE lib = ?1 AND book = ?2", params![lib, book])?;
+        tx.execute("DELETE FROM chapters WHERE lib = ?1 AND book = ?2", params![lib, book])?;
         let mut seq: i64 = 0;
         {
-            let mut ins_ch = tx.prepare("INSERT INTO chapters VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            let mut ins_seg = tx.prepare("INSERT INTO segments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+            let mut ins_ch = tx.prepare("INSERT INTO chapters VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            let mut ins_seg = tx.prepare("INSERT INTO segments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
             for (ci, ch) in chapters.iter().enumerate() {
                 let first = seq;
                 for (pi, p) in ch.paras.iter().enumerate() {
-                    let kind = if p.kind == BlockKind::Heading { "heading" } else { "para" };
+                    let kind = match p.kind {
+                        BlockKind::Heading => "heading",
+                        BlockKind::Para => "para",
+                        BlockKind::Image => "image",
+                    };
                     for s in &p.sentences {
-                        ins_seg.execute(params![book, seq, ci as i64, pi as i64, kind, s.raw, s.tts, s.lang.code(), s.line_end])?;
+                        ins_seg.execute(params![lib, book, seq, ci as i64, pi as i64, kind, s.raw, s.tts, s.lang.code(), s.line_end])?;
                         seq += 1;
                     }
                 }
-                ins_ch.execute(params![book, ci as i64, ch.title, first, seq - first])?;
+                ins_ch.execute(params![lib, book, ci as i64, ch.title, first, seq - first])?;
+            }
+        }
+        {
+            // The same sentence nearest the old place; left alone if it is gone.
+            let mut find = tx.prepare(
+                "SELECT seq FROM segments WHERE lib = ?1 AND book = ?2 AND raw = ?3 ORDER BY abs(seq - ?4) LIMIT 1",
+            )?;
+            for (note, old, raw) in &anchors {
+                let Some(new) = find.query_row(params![lib, book, raw, old], |r| r.get::<_, i64>(0)).optional()? else {
+                    continue;
+                };
+                match note {
+                    Some(id) => tx.execute("UPDATE notes SET seq = ?1 WHERE id = ?2", params![new, id])?,
+                    None => tx.execute("UPDATE progress SET seq = ?1 WHERE lib = ?2 AND book = ?3", params![new, lib, book])?,
+                };
             }
         }
         tx.execute(
-            "INSERT OR REPLACE INTO imports VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![book, title, lang.code(), source.path, source.size, source.mtime, clean::VERSION, seq, now()],
+            "INSERT OR REPLACE INTO imports VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![lib, book, title, lang.code(), source.path, source.size, source.mtime, clean::VERSION, seq, now()],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn outline(&self, book: i64) -> Result<Vec<ChapterInfo>> {
-        let mut stmt = self.conn.prepare_cached("SELECT idx, title, first_seq, count FROM chapters WHERE book = ?1 ORDER BY idx")?;
-        let rows = stmt.query_map([book], |r| {
+    pub fn outline(&self, book: &BookKey) -> Result<Vec<ChapterInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT idx, title, first_seq, count FROM chapters WHERE lib = ?1 AND book = ?2 ORDER BY idx")?;
+        let rows = stmt.query_map(params![book.lib, book.id], |r| {
             Ok(ChapterInfo { idx: r.get(0)?, title: r.get(1)?, first_seq: r.get(2)?, count: r.get(3)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -223,102 +324,142 @@ impl Store {
     }
 
     /// Every non-empty TTS text of a book, in reading order.
-    pub fn spoken_texts(&self, book: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached("SELECT tts FROM segments WHERE book = ?1 AND tts <> '' ORDER BY seq")?;
-        let rows = stmt.query_map([book], |r| r.get(0))?;
+    pub fn spoken_texts(&self, book: &BookKey) -> Result<Vec<String>> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT tts FROM segments WHERE lib = ?1 AND book = ?2 AND tts <> '' ORDER BY seq")?;
+        let rows = stmt.query_map(params![book.lib, book.id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Rows in the translation cache.
+    /// Queues a Happy Path signal (JSON) that could not be delivered.
+    pub fn add_hp_pending(&self, signal: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO hp_pending (signal, created_at) VALUES (?1, ?2)", params![signal, now()])?;
+        Ok(())
+    }
+
+    /// The oldest undelivered signals, as (id, JSON).
+    pub fn hp_pending(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, signal FROM hp_pending ORDER BY id LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn hp_pending_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM hp_pending", [], |r| r.get(0))?)
+    }
+
+    pub fn remove_hp_pending(&self, ids: &[i64]) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached("DELETE FROM hp_pending WHERE id = ?1")?;
+        for id in ids {
+            stmt.execute([id])?;
+        }
+        Ok(())
+    }
+
     pub fn translation_count(&self) -> Result<i64> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM translations", [], |r| r.get(0))?)
     }
 
-    pub fn chapter(&self, book: i64, idx: i64) -> Result<Vec<Segment>> {
-        self.segments_where("book = ?1 AND chapter = ?2 ORDER BY seq", params![book, idx])
+    pub fn chapter(&self, book: &BookKey, idx: i64) -> Result<Vec<Segment>> {
+        self.segments_where("lib = ?1 AND book = ?2 AND chapter = ?3 ORDER BY seq", params![book.lib, book.id, idx])
     }
 
-    pub fn segment(&self, book: i64, seq: i64) -> Result<Option<Segment>> {
-        Ok(self.segments_where("book = ?1 AND seq = ?2", params![book, seq])?.into_iter().next())
+    pub fn segment(&self, book: &BookKey, seq: i64) -> Result<Option<Segment>> {
+        Ok(self.segments_where("lib = ?1 AND book = ?2 AND seq = ?3", params![book.lib, book.id, seq])?.into_iter().next())
     }
 
     /// The sentences that have something to say, as `(seq, tts text)`.
-    pub fn speakable(&self, book: i64) -> Result<Vec<(i64, String)>> {
-        let mut stmt = self.conn.prepare_cached("SELECT seq, tts FROM segments WHERE book = ?1 AND tts <> '' ORDER BY seq")?;
-        let rows = stmt.query_map([book], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    pub fn speakable(&self, book: &BookKey) -> Result<Vec<(i64, String)>> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT seq, tts FROM segments WHERE lib = ?1 AND book = ?2 AND tts <> '' ORDER BY seq")?;
+        let rows = stmt.query_map(params![book.lib, book.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Queued books, oldest first.
     pub fn pregen_queue(&self) -> Result<Vec<Pregen>> {
-        let mut stmt = self.conn.prepare_cached("SELECT book, added_at, done_at FROM pregen ORDER BY added_at, book")?;
-        let rows = stmt.query_map([], |r| Ok(Pregen { book: r.get(0)?, added_at: r.get(1)?, done_at: r.get(2)? }))?;
+        let mut stmt = self.conn.prepare_cached("SELECT lib, book, added_at, done_at FROM pregen ORDER BY added_at, lib, book")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Pregen { book: BookKey::new(r.get::<_, String>(0)?, r.get(1)?), added_at: r.get(2)?, done_at: r.get(3)? })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn pregen(&self, book: i64) -> Result<Option<Pregen>> {
-        Ok(self.pregen_queue()?.into_iter().find(|p| p.book == book))
+    pub fn pregen(&self, book: &BookKey) -> Result<Option<Pregen>> {
+        Ok(self.pregen_queue()?.into_iter().find(|p| &p.book == book))
     }
 
-    pub fn add_pregen(&self, book: i64) -> Result<()> {
-        self.conn.execute("INSERT OR IGNORE INTO pregen VALUES (?1, ?2, NULL)", params![book, now()])?;
+    pub fn add_pregen(&self, book: &BookKey) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO pregen VALUES (?1, ?2, ?3, NULL)", params![book.lib, book.id, now()])?;
         Ok(())
     }
 
-    pub fn remove_pregen(&self, book: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM pregen WHERE book = ?1", [book])? > 0)
+    pub fn remove_pregen(&self, book: &BookKey) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM pregen WHERE lib = ?1 AND book = ?2", params![book.lib, book.id])? > 0)
     }
 
-    pub fn set_pregen_done(&self, book: i64, done: bool) -> Result<()> {
+    pub fn set_pregen_done(&self, book: &BookKey, done: bool) -> Result<()> {
         let at = done.then(now);
-        self.conn.execute("UPDATE pregen SET done_at = ?2 WHERE book = ?1", params![book, at])?;
+        self.conn.execute("UPDATE pregen SET done_at = ?3 WHERE lib = ?1 AND book = ?2", params![book.lib, book.id, at])?;
         Ok(())
     }
 
-    pub fn progress(&self, book: i64) -> Result<Option<Progress>> {
-        Ok(self.all_progress(Some(book))?.into_iter().next())
+    pub fn progress(&self, book: &BookKey) -> Result<Option<Progress>> {
+        Ok(self.progress_where(Some(book))?.into_iter().next())
     }
 
-    pub fn all_progress(&self, book: Option<i64>) -> Result<Vec<Progress>> {
+    /// Every book's progress, most recently listened first.
+    pub fn all_progress(&self) -> Result<Vec<Progress>> {
+        self.progress_where(None)
+    }
+
+    fn progress_where(&self, book: Option<&BookKey>) -> Result<Vec<Progress>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT p.book, p.seq, COALESCE(s.chapter, 0), COALESCE(i.total, 0), p.updated_at
+            "SELECT p.lib, p.book, p.seq, COALESCE(s.chapter, 0), COALESCE(i.total, 0), p.updated_at
              FROM progress p
-             LEFT JOIN segments s ON s.book = p.book AND s.seq = p.seq
-             LEFT JOIN imports i ON i.book = p.book
-             WHERE ?1 IS NULL OR p.book = ?1
+             LEFT JOIN segments s ON s.lib = p.lib AND s.book = p.book AND s.seq = p.seq
+             LEFT JOIN imports i ON i.lib = p.lib AND i.book = p.book
+             WHERE ?1 IS NULL OR (p.lib = ?1 AND p.book = ?2)
              ORDER BY p.updated_at DESC",
         )?;
-        let rows = stmt.query_map([book], |r| {
-            Ok(Progress { book: r.get(0)?, seq: r.get(1)?, chapter: r.get(2)?, total: r.get(3)?, updated_at: r.get(4)? })
+        let rows = stmt.query_map(params![book.map(|b| &b.lib), book.map(|b| b.id)], |r| {
+            Ok(Progress {
+                book: BookKey::new(r.get::<_, String>(0)?, r.get(1)?),
+                seq: r.get(2)?,
+                chapter: r.get(3)?,
+                total: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_progress(&self, book: i64, seq: i64) -> Result<()> {
+    pub fn set_progress(&self, book: &BookKey, seq: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO progress VALUES (?1, ?2, ?3) ON CONFLICT(book) DO UPDATE SET seq = ?2, updated_at = ?3",
-            params![book, seq, now()],
+            "INSERT INTO progress VALUES (?1, ?2, ?3, ?4) ON CONFLICT(lib, book) DO UPDATE SET seq = ?3, updated_at = ?4",
+            params![book.lib, book.id, seq, now()],
         )?;
         Ok(())
     }
 
-    pub fn notes(&self, book: i64) -> Result<Vec<Note>> {
+    pub fn notes(&self, book: &BookKey) -> Result<Vec<Note>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, book, seq, quote, note, created_at FROM notes WHERE book = ?1 ORDER BY seq, id",
+            "SELECT id, seq, quote, note, created_at FROM notes WHERE lib = ?1 AND book = ?2 ORDER BY seq, id",
         )?;
-        let rows = stmt.query_map([book], |r| {
-            Ok(Note { id: r.get(0)?, book: r.get(1)?, seq: r.get(2)?, quote: r.get(3)?, note: r.get(4)?, created_at: r.get(5)? })
+        let rows = stmt.query_map(params![book.lib, book.id], |r| {
+            Ok(Note { id: r.get(0)?, book: book.clone(), seq: r.get(1)?, quote: r.get(2)?, note: r.get(3)?, created_at: r.get(4)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn add_note(&self, book: i64, seq: i64, quote: &str, note: &str) -> Result<Note> {
+    pub fn add_note(&self, book: &BookKey, seq: i64, quote: &str, note: &str) -> Result<Note> {
         let created_at = now();
         self.conn.execute(
-            "INSERT INTO notes (book, seq, quote, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![book, seq, quote, note, created_at],
+            "INSERT INTO notes (lib, book, seq, quote, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![book.lib, book.id, seq, quote, note, created_at],
         )?;
-        Ok(Note { id: self.conn.last_insert_rowid(), book, seq, quote: quote.into(), note: note.into(), created_at })
+        Ok(Note { id: self.conn.last_insert_rowid(), book: book.clone(), seq, quote: quote.into(), note: note.into(), created_at })
     }
 
     pub fn update_note(&self, id: i64, note: &str) -> Result<bool> {
@@ -334,10 +475,11 @@ impl Store {
         Ok(self.conn.query_row("SELECT result FROM translations WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
-    pub fn save_translation(&self, key: &str, book: Option<i64>, seq: Option<i64>, text: &str, result: &str) -> Result<()> {
+    pub fn save_translation(&self, key: &str, book: Option<&BookKey>, seq: Option<i64>, text: &str, result: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO translations VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![key, book, seq, text, result, now()],
+            "INSERT OR REPLACE INTO translations (key, lib, book, seq, text, result, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![key, book.map(|b| &b.lib), book.map(|b| b.id), seq, text, result, now()],
         )?;
         Ok(())
     }
@@ -371,32 +513,86 @@ mod tests {
     fn import_roundtrip() {
         let dir = std::env::temp_dir().join(format!("auris-test-{}", std::process::id()));
         let mut store = Store::open(&dir.join("t.db")).unwrap();
+        let k = BookKey::new("main", 7);
+        let other = BookKey::new("en", 7);
         let chapters = vec![clean::Chapter {
             title: "第一章".into(),
             paras: vec![clean::Para { kind: BlockKind::Para, sentences: clean::split_block("你好。世界！", Lang::Zh) }],
         }];
         let src = Source { path: "a.epub".into(), size: 1, mtime: 2 };
-        store.save_import(7, "书", Lang::Zh, &src, &chapters).unwrap();
-        assert_eq!(store.imported_source(7).unwrap(), Some(src));
-        assert_eq!(store.outline(7).unwrap()[0].count, 2);
-        assert_eq!(store.segment(7, 1).unwrap().unwrap().raw, "世界！");
-        store.set_progress(7, 1).unwrap();
-        let p = store.progress(7).unwrap().unwrap();
+        store.save_import(&k, "书", Lang::Zh, &src, &chapters).unwrap();
+        assert_eq!(store.imported_source(&k).unwrap(), Some(src.clone()));
+        assert_eq!(store.outline(&k).unwrap()[0].count, 2);
+        assert_eq!(store.segment(&k, 1).unwrap().unwrap().raw, "世界！");
+        store.set_progress(&k, 1).unwrap();
+        let p = store.progress(&k).unwrap().unwrap();
         assert_eq!((p.seq, p.total), (1, 2));
-        let n = store.add_note(7, 1, "世界！", "好句").unwrap();
+        // The same Calibre id in another library is another book.
+        assert!(store.progress(&other).unwrap().is_none());
+        assert!(store.outline(&other).unwrap().is_empty());
+        let n = store.add_note(&k, 1, "世界！", "好句").unwrap();
         assert!(store.update_note(n.id, "改过").unwrap());
-        assert_eq!(store.notes(7).unwrap()[0].note, "改过");
+        assert_eq!(store.notes(&k).unwrap()[0].note, "改过");
+        // Re-imported with a picture in front: position and note follow the sentence.
+        let picture = clean::Sentence { raw: "images/a.jpg".into(), tts: String::new(), lang: Lang::Zh, line_end: false };
+        let mut again = chapters.clone();
+        again[0].paras.insert(0, clean::Para { kind: BlockKind::Image, sentences: vec![picture] });
+        store.save_import(&k, "书", Lang::Zh, &src, &again).unwrap();
+        assert_eq!(store.progress(&k).unwrap().unwrap().seq, 2);
+        assert_eq!(store.notes(&k).unwrap()[0].seq, 2);
+        assert_eq!(store.chapter(&k, 0).unwrap()[0].kind, BlockKind::Image);
+        store.save_import(&k, "书", Lang::Zh, &src, &chapters).unwrap();
         assert!(store.delete_note(n.id).unwrap());
-        assert!(store.notes(7).unwrap().is_empty());
-        assert_eq!(store.speakable(7).unwrap().len(), 2);
-        store.add_pregen(7).unwrap();
-        store.add_pregen(7).unwrap();
+        assert!(store.notes(&k).unwrap().is_empty());
+        assert_eq!(store.speakable(&k).unwrap().len(), 2);
+        store.add_pregen(&k).unwrap();
+        store.add_pregen(&k).unwrap();
         assert_eq!(store.pregen_queue().unwrap().len(), 1);
-        store.set_pregen_done(7, true).unwrap();
-        assert!(store.pregen(7).unwrap().unwrap().done_at.is_some());
-        assert!(store.remove_pregen(7).unwrap());
-        assert!(store.pregen(7).unwrap().is_none());
+        store.set_pregen_done(&k, true).unwrap();
+        assert!(store.pregen(&k).unwrap().unwrap().done_at.is_some());
+        assert!(store.remove_pregen(&k).unwrap());
+        assert!(store.pregen(&k).unwrap().is_none());
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_single_library_database() {
+        let dir = std::env::temp_dir().join(format!("auris-test-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE imports(book INTEGER PRIMARY KEY, title TEXT NOT NULL, lang TEXT NOT NULL,
+                   source TEXT NOT NULL, source_size INTEGER NOT NULL, source_mtime INTEGER NOT NULL,
+                   cleaner INTEGER NOT NULL, total INTEGER NOT NULL, imported_at TEXT NOT NULL);
+                 CREATE TABLE chapters(book INTEGER NOT NULL, idx INTEGER NOT NULL, title TEXT NOT NULL,
+                   first_seq INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(book, idx)) WITHOUT ROWID;
+                 CREATE TABLE segments(book INTEGER NOT NULL, seq INTEGER NOT NULL, chapter INTEGER NOT NULL,
+                   para INTEGER NOT NULL, kind TEXT NOT NULL, raw TEXT NOT NULL, tts TEXT NOT NULL, lang TEXT NOT NULL,
+                   line_end INTEGER NOT NULL, PRIMARY KEY(book, seq)) WITHOUT ROWID;
+                 CREATE TABLE progress(book INTEGER PRIMARY KEY, seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, book INTEGER NOT NULL, seq INTEGER NOT NULL,
+                   quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE INDEX notes_book ON notes(book, seq);
+                 INSERT INTO imports VALUES (5, '书', 'zh', 'a.epub', 1, 2, 1, 1, 'x');
+                 INSERT INTO chapters VALUES (5, 0, '一', 0, 1);
+                 INSERT INTO segments VALUES (5, 0, 0, 0, 'para', '你好。', '你好。', 'zh', 0);
+                 INSERT INTO progress VALUES (5, 0, '2026-01-01T00:00:00Z');
+                 INSERT INTO notes (book, seq, quote, note, created_at) VALUES (5, 0, '你好。', '', 'x');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let k = BookKey::new("main", 5);
+        assert_eq!(store.progress(&k).unwrap().unwrap().total, 1);
+        assert_eq!(store.notes(&k).unwrap().len(), 1);
+        assert_eq!(store.segment(&k, 0).unwrap().unwrap().raw, "你好。");
+        assert!(store.pregen_queue().unwrap().is_empty());
+        drop(store);
+        // Opening again does not migrate twice.
+        Store::open(&path).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

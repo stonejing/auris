@@ -1,4 +1,4 @@
-import { api, type ChapterInfo, type ChapterView, type Outline } from "./api";
+import { api, type ChapterInfo, type ChapterView, type Clip, type Lang, type Outline, type WordSpan } from "./api";
 
 /** Stop after a deadline, or when playback leaves the given chapter. */
 export type Sleep = null | { kind: "time"; until: number } | { kind: "chapter"; chapter: number };
@@ -13,7 +13,18 @@ export interface PlayerState {
   sleep: Sleep;
 }
 
+/** The word being spoken: a character range in sentence `seq`. */
+export interface SpokenWord {
+  seq: number;
+  from: number;
+  to: number;
+}
+
 const PREFETCH = 4;
+/** How often the spoken word is checked against the audio position. */
+const WORD_TICK_MS = 50;
+/** Pausing turns the voice down over this long instead of cutting it off. */
+const FADE_MS = 400;
 
 /**
  * Sentence-by-sentence playback: each sentence is its own clip, fetched from
@@ -25,13 +36,20 @@ export class Engine {
   private listeners = new Set<() => void>();
   private chapters = new Map<number, Promise<ChapterView>>();
   private speakable = new Map<number, number[]>();
-  private clips = new Map<number, Promise<string>>();
+  private sentences = new Map<number, { text: string; lang: Lang }>();
+  private clips = new Map<number, Promise<Clip>>();
+  private wordListeners = new Set<(w: SpokenWord | null) => void>();
+  /** The sentence playing now and its word timings (null: estimate them). */
+  private timing: { seq: number; words: WordSpan[] | null } | null = null;
+  private word: SpokenWord | null = null;
+  private wordTimer: number | undefined;
   /** Bumped on every jump so stale async work can tell it lost the race. */
   private token = 0;
   private lastSaved = -1;
+  private fadeTimer: number | undefined;
 
   constructor(
-    readonly bookId: number,
+    readonly bookKey: string,
     readonly outline: Outline,
     startSeq: number,
     rate: number,
@@ -52,6 +70,15 @@ export class Engine {
   };
 
   getState = () => this.state;
+
+  /** Follows the word being spoken; called only when it changes. */
+  onWord(fn: (w: SpokenWord | null) => void) {
+    this.wordListeners.add(fn);
+    fn(this.word);
+    return () => {
+      this.wordListeners.delete(fn);
+    };
+  }
 
   private set(patch: Partial<PlayerState>) {
     this.state = { ...this.state, ...patch };
@@ -79,11 +106,12 @@ export class Engine {
   loadChapter(idx: number): Promise<ChapterView> {
     let p = this.chapters.get(idx);
     if (!p) {
-      p = api.chapter(this.bookId, idx).then((ch) => {
+      p = api.chapter(this.bookKey, idx).then((ch) => {
         this.speakable.set(
           idx,
           ch.paras.flatMap((para) => para.sentences.filter((s) => s.speak).map((s) => s.seq)),
         );
+        for (const para of ch.paras) for (const s of para.sentences) this.sentences.set(s.seq, { text: s.text, lang: s.lang });
         return ch;
       });
       p.catch(() => this.chapters.delete(idx));
@@ -107,10 +135,10 @@ export class Engine {
 
   // --- audio -----------------------------------------------------------------
 
-  private clipUrl(seq: number): Promise<string> {
+  private clip(seq: number): Promise<Clip> {
     let p = this.clips.get(seq);
     if (!p) {
-      p = api.clip(this.bookId, seq).then((c) => c.url);
+      p = api.clip(this.bookKey, seq);
       p.catch(() => this.clips.delete(seq));
       this.clips.set(seq, p);
     }
@@ -123,8 +151,8 @@ export class Engine {
       const next = await this.findSpeakable(cur + 1, 1);
       if (next === null) return;
       // Warm the HTTP cache too, so the audio element starts instantly.
-      this.clipUrl(next)
-        .then((url) => fetch(url))
+      this.clip(next)
+        .then((c) => fetch(c.url))
         .catch(() => undefined);
       cur = next;
     }
@@ -142,13 +170,17 @@ export class Engine {
         return;
       }
       this.set({ seq: target });
-      const url = await this.clipUrl(target);
+      this.stopWords();
+      const clip = await this.clip(target);
       if (token !== this.token) return;
-      this.audio.src = url;
+      this.cancelFade();
+      this.audio.src = clip.url;
       this.audio.playbackRate = this.state.rate;
       await this.audio.play();
       if (token !== this.token) return;
       this.set({ loading: false });
+      this.timing = { seq: target, words: clip.words.length ? clip.words : null };
+      this.followWords();
       this.saveProgress(target);
       void this.prefetch(target);
     } catch (e) {
@@ -159,9 +191,41 @@ export class Engine {
 
   pause() {
     this.token++;
-    this.audio.pause();
+    // The word stays marked where the voice stopped.
+    window.clearInterval(this.wordTimer);
+    this.fadeOut();
     this.set({ playing: false, loading: false });
     this.saveProgress(this.state.seq);
+  }
+
+  /** Lowers the volume to nothing, then pauses; restores it for the next play. */
+  private fadeOut() {
+    const audio = this.audio;
+    this.cancelFade();
+    // iOS ignores `volume`, and timers barely run in a hidden page: stop at once there.
+    if (audio.paused || audio.ended || document.hidden || !volumeWorks(audio)) {
+      audio.pause();
+      return;
+    }
+    const start = performance.now();
+    const step = () => {
+      const t = (performance.now() - start) / FADE_MS;
+      if (t >= 1) {
+        this.cancelFade();
+        audio.pause();
+        return;
+      }
+      // Ease out, so the drop sounds even rather than sudden at the end.
+      audio.volume = (1 - t) * (1 - t);
+      this.fadeTimer = window.setTimeout(step, 16);
+    };
+    step();
+  }
+
+  private cancelFade() {
+    window.clearTimeout(this.fadeTimer);
+    this.fadeTimer = undefined;
+    this.audio.volume = 1;
   }
 
   toggle() {
@@ -173,6 +237,7 @@ export class Engine {
   async seek(seq: number) {
     if (this.state.playing) return this.play(seq);
     const target = (await this.findSpeakable(seq, 1)) ?? seq;
+    this.stopWords();
     this.set({ seq: target, error: null });
     this.saveProgress(target);
   }
@@ -183,6 +248,8 @@ export class Engine {
 
   /** The sleep timer only takes effect between sentences, so a sentence is never cut off. */
   private async onEnded() {
+    // The sentence ran out while a pause was fading it.
+    if (!this.state.playing) return;
     const sleep = this.state.sleep;
     if (sleep?.kind === "time" && Date.now() >= sleep.until) {
       this.set({ sleep: null });
@@ -228,15 +295,86 @@ export class Engine {
   private saveProgress(seq: number) {
     if (seq === this.lastSaved) return;
     this.lastSaved = seq;
-    api.saveProgress(this.bookId, seq).catch(() => {
+    api.saveProgress(this.bookKey, seq).catch(() => {
       this.lastSaved = -1;
     });
   }
 
+  // --- the word being spoken ---------------------------------------------------
+
+  /**
+   * Checks the audio position often and reports when the word changes. A timer
+   * rather than animation frames, which stop whenever the page is not painted.
+   */
+  private followWords() {
+    window.clearInterval(this.wordTimer);
+    this.wordTimer = window.setInterval(() => {
+      const timing = this.timing;
+      if (!timing || !this.state.playing) return;
+      const words = timing.words ?? this.estimateWords(timing.seq);
+      if (words) {
+        const ms = this.audio.currentTime * 1000;
+        let hit: WordSpan | undefined;
+        for (const w of words) {
+          if (w[0] > ms) break;
+          hit = w;
+        }
+        this.setWord(hit ? { seq: timing.seq, from: hit[2], to: hit[3] } : null);
+      }
+    }, WORD_TICK_MS);
+  }
+
+  private stopWords() {
+    window.clearInterval(this.wordTimer);
+    this.timing = null;
+    this.setWord(null);
+  }
+
+  private setWord(w: SpokenWord | null) {
+    const cur = this.word;
+    if (cur === w || (cur && w && cur.seq === w.seq && cur.from === w.from && cur.to === w.to)) return;
+    this.word = w;
+    this.wordListeners.forEach((fn) => fn(w));
+  }
+
+  /**
+   * For clips without word timings (Lark reports none; only older cached clips have them): spread
+   * the words over the clip by their length. Rough, but it keeps pace.
+   */
+  private estimateWords(seq: number): WordSpan[] | null {
+    const sentence = this.sentences.get(seq);
+    const duration = this.audio.duration * 1000;
+    if (!sentence || !Number.isFinite(duration) || duration <= 0) return null;
+    const pattern = sentence.lang === "en" ? /[A-Za-z0-9][A-Za-z0-9'’-]*/g : /[A-Za-z0-9]+|[\p{L}\p{N}]/gu;
+    const tokens = [...sentence.text.matchAll(pattern)].map((m) => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
+    const total = tokens.reduce((n, [a, b]) => n + (b - a), 0);
+    if (total === 0) return null;
+    let done = 0;
+    const words = tokens.map(([a, b]): WordSpan => {
+      const start = (done / total) * duration;
+      done += b - a;
+      return [start, (done / total) * duration, a, b];
+    });
+    // Found again every frame otherwise; the duration does not change for this clip.
+    if (this.timing?.seq === seq) this.timing.words = words;
+    return words;
+  }
+
   destroy() {
     this.token++;
+    this.stopWords();
+    this.wordListeners.clear();
+    this.cancelFade();
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.listeners.clear();
   }
+}
+
+function volumeWorks(audio: HTMLAudioElement): boolean {
+  const before = audio.volume;
+  audio.volume = before === 0.5 ? 0.25 : 0.5;
+  const works = audio.volume !== before;
+  audio.volume = before;
+  return works;
 }

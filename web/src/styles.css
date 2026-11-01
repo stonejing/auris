@@ -1,3 +1,12 @@
+/* CJK fonts draw curly quotes, apostrophes and dashes full-width, which
+   leaves gaps in English ("Einstein’s"). English sentences take just those
+   characters from a Latin font; Chinese keeps its full-width ones. */
+@font-face {
+  font-family: "Latin Punctuation";
+  src: local("Georgia"), local("Times New Roman");
+  unicode-range: U+2013-2014, U+2018-2019, U+201C-201D, U+2026;
+}
+
 :root {
   --bg: #f7f1e6;
   --surface: #fffaf2;
@@ -586,6 +595,19 @@ select:focus-visible {
   text-indent: 2em;
 }
 
+/* A picture from the book, at its own size but never wider than the page. */
+.page .pic {
+  margin: 1.2em 0;
+  text-align: center;
+}
+
+.page .pic img {
+  max-width: 100%;
+  max-height: 80vh;
+  height: auto;
+  border-radius: 4px;
+}
+
 .page h2 {
   margin: 1.2em 0 0.8em;
   font-size: 1.35em;
@@ -608,8 +630,20 @@ select:focus-visible {
   box-shadow: 0 0 0 3px var(--highlight);
 }
 
+.s:lang(en) {
+  font-family: "Latin Punctuation", var(--serif);
+}
+
 .s.mute {
   color: var(--muted);
+}
+
+/* Kana readings over kanji: small, quiet, and never part of a selection. */
+.s rt {
+  font-size: 0.5em;
+  color: var(--muted);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .follow-btn {
@@ -926,6 +960,17 @@ select:focus-visible {
   outline-offset: 2px;
 }
 
+/* The word being spoken, inside the highlighted sentence. */
+::highlight(auris-spoken) {
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* The tapped word inside the picked sentence (set from Player via CSS.highlights). */
+::highlight(auris-word) {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
 .s.flash {
   animation: flash 1.6s ease-out;
 }
@@ -1046,6 +1091,17 @@ select:focus-visible {
   color: var(--bg);
   font-size: 13px;
   box-shadow: var(--shadow);
+}
+
+.toast-action {
+  margin-left: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-soft);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .tr-card {
@@ -1400,6 +1456,11 @@ select:focus-visible {
   color: #2e7d4f;
 }
 
+.lib-path {
+  overflow-wrap: anywhere;
+  margin-bottom: 4px;
+}
+
 .small-btn {
   padding: 2px 0;
   font-size: 12.5px;
@@ -1556,3 +1617,120 @@ kbd {
   }
 }
 
+/* ---------- Happy Path ---------- */
+
+.w {
+  text-decoration-line: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 4px;
+}
+
+.w-unseen {
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.w-new,
+.w-learning {
+  text-decoration-color: color-mix(in srgb, #2f7fd1 55%, transparent);
+  text-decoration-style: wavy;
+  text-decoration-thickness: 1px;
+}
+
+.hp-term {
+  font-family: var(--serif);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+  -webkit-line-clamp: unset;
+}
+
+.hp-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0 8px;
+}
+
+.hp-chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.hp-chip.hp-unseen {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.hp-chip.hp-new,
+.hp-chip.hp-learning {
+  background: rgba(47, 127, 209, 0.14);
+  color: #2f7fd1;
+}
+
+.hp-chip.hp-known {
+  background: rgba(46, 125, 79, 0.14);
+  color: #2e7d4f;
+}
+
+.hp-meaning {
+  margin-bottom: 10px;
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+.hp-example {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  line-height: 1.6;
+}
+
+.hp-review {
+  margin: 3em 0 0;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.6;
+  text-indent: 0;
+}
+
+.hp-review-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hp-review ul {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hp-review li {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.hp-review-term {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hp-review-sentence {
+  margin-top: 4px;
+  font-family: var(--serif);
+}

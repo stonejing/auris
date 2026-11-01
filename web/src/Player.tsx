@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, type BookDetail, type ChapterView, type Note, type SettingsView, type Translation } from "./api";
+import { api, type BookDetail, type ChapterView, type HpStatus, type JaWord, type Note, type SettingsView, type Translation } from "./api";
 import { Engine, type Sleep } from "./engine";
 import { Cover } from "./Library";
+import { ChapterReview, LookupCard, caretAt, highlightWord, markWords, marksEnabled, normalize, singleWord, wordAt } from "./HappyPath";
 import { Icon } from "./icons";
+import { furiganaEnabled } from "./prefs";
 import { SettingsPanel } from "./Settings";
 
 /** The action menu for a clicked sentence or a text selection. */
@@ -13,7 +15,78 @@ interface Popup {
   x: number;
   top: number;
   bottom: number;
+  /** The English word tapped, or the English/Japanese word selected, for looking up in Happy Path. */
+  word?: string;
+  /** Where the tapped word is, to highlight it (a selection shows itself). */
+  wordRange?: Range;
 }
+
+const SPOKEN_HIGHLIGHT = "auris-spoken";
+
+/** Text nodes of an element, leaving out ruby readings so offsets match the sentence's own text. */
+function textWalker(el: Node): TreeWalker {
+  return document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement?.closest("rt") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+}
+
+/** An element's text without its ruby readings. */
+function plainText(el: Node | null | undefined): string {
+  if (!el) return "";
+  const walker = textWalker(el);
+  let out = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) out += node.textContent ?? "";
+  return out;
+}
+
+/** The Japanese word under a screen point in a sentence element, by the words the server found. */
+function jaWordAt(el: Element, words: JaWord[], x: number, y: number): { word: string; range: Range } | null {
+  const caret = caretAt(x, y);
+  if (!caret || !el.contains(caret.node)) return null;
+  // A tap on a reading counts as a tap on the kanji under it.
+  let { node, offset } = caret;
+  const rt = node.parentElement?.closest("rt");
+  if (rt) {
+    const base = textWalker(rt.parentElement!).nextNode();
+    if (!base) return null;
+    [node, offset] = [base, 0];
+  }
+  const walker = textWalker(el);
+  let at = 0;
+  for (let n = walker.nextNode(); n && n !== node; n = walker.nextNode()) at += n.textContent?.length ?? 0;
+  at += offset;
+  // The caret falls between characters, so the word before it may be the one tapped.
+  for (const w of words.filter((w) => w.from <= at && at <= w.to)) {
+    const range = textRange(el, w.from, w.to);
+    const hit = range && [...range.getClientRects()].some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+    if (range && hit) return { word: w.lemma, range };
+  }
+  return null;
+}
+
+/** A range over characters `from..to` of an element's text, across the nodes it is split into. */
+function textRange(el: Element, from: number, to: number): Range | null {
+  const walker = textWalker(el);
+  const range = document.createRange();
+  let at = 0;
+  let started = false;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const len = node.textContent?.length ?? 0;
+    if (!started && from < at + len) {
+      range.setStart(node, from - at);
+      started = true;
+    }
+    if (started && to <= at + len) {
+      range.setEnd(node, to - at);
+      return range;
+    }
+    at += len;
+  }
+  return null;
+}
+
+/** Where the sentence being read stays while following, as a share of the reader's height. */
+const FOLLOW_ANCHOR = 0.33;
 
 interface Editing {
   seq: number;
@@ -59,13 +132,43 @@ export function Player({
   const [editing, setEditing] = useState<Editing | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [translating, setTranslating] = useState<Translating | null>(null);
+  const [hpEnabled, setHpEnabled] = useState(false);
+  const [lookingUp, setLookingUp] = useState<Popup | null>(null);
+  const [marks, setMarks] = useState<Map<string, HpStatus>>(new Map());
+  /** Bumped to fetch the chapter's marks again (after taking back "I know this"). */
+  const [marksVersion, setMarksVersion] = useState(0);
+  /** A word just marked known, offered for undo while the toast shows. */
+  const [undoKnown, setUndoKnown] = useState<{ seq: number; term: string } | null>(null);
   const [scrollTarget, setScrollTarget] = useState<number | null>(null);
   const readerRef = useRef<HTMLDivElement>(null);
   const tocRef = useRef<HTMLDivElement>(null);
 
+  // The word being spoken, marked as the voice reaches it.
   useEffect(() => {
-    api.notes(book.id).then(setNotes, () => undefined);
-  }, [book.id]);
+    if (!("highlights" in CSS)) return;
+    const off = engine.onWord((w) => {
+      const el = w && readerRef.current?.querySelector(`[data-seq="${w.seq}"]`);
+      const range = el ? textRange(el, w.from, w.to) : null;
+      if (range) CSS.highlights.set(SPOKEN_HIGHLIGHT, new Highlight(range));
+      else CSS.highlights.delete(SPOKEN_HIGHLIGHT);
+    });
+    return () => {
+      off();
+      CSS.highlights.delete(SPOKEN_HIGHLIGHT);
+    };
+  }, [engine]);
+
+  // The word a menu or lookup card is about stands out from its sentence.
+  const wordRange = hpEnabled ? (lookingUp?.wordRange ?? popup?.wordRange) : undefined;
+  useEffect(() => {
+    highlightWord(wordRange);
+    return () => highlightWord(undefined);
+  }, [wordRange]);
+
+  useEffect(() => {
+    api.notes(book.key).then(setNotes, () => undefined);
+    api.hpStatus().then((s) => setHpEnabled(s.configured), () => undefined);
+  }, [book.key]);
 
   const notesBySeq = useMemo(() => {
     const m = new Map<number, Note[]>();
@@ -82,15 +185,62 @@ export function Player({
     };
   }, [engine, shownIdx]);
 
+  const furigana = furiganaEnabled();
+  const hasEnglish = !!chapter?.paras.some((p) => p.sentences.some((x) => x.lang === "en"));
+
+  // Light underlines for words not learned yet; Happy Path records nothing for this.
+  useEffect(() => {
+    setMarks(new Map());
+    if (!hpEnabled || !hasEnglish || !marksEnabled() || chapter?.idx !== shownIdx) return;
+    let live = true;
+    api.hpMarks(book.key, shownIdx).then(
+      (r) => live && setMarks(new Map(Object.entries(r.marks))),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [hpEnabled, hasEnglish, chapter, shownIdx, book.key, marksVersion]);
+
+  /** Tells Happy Path the user knows a word (or takes it back); the underline follows at once. */
+  const markKnown = async (seq: number, term: string, known: boolean): Promise<boolean> => {
+    try {
+      const r = await api.hpKnown({ book: book.key, seq, term, known });
+      if (known) {
+        setMarks((m) => {
+          const next = new Map(m);
+          next.delete(normalize(term));
+          next.delete(normalize(r.lemma));
+          return next;
+        });
+        setUndoKnown({ seq, term });
+        setToast(`已标为认识「${term}」`);
+      } else {
+        setMarksVersion((v) => v + 1);
+        setUndoKnown(null);
+        setToast(`已撤销「${term}」`);
+      }
+      return true;
+    } catch (e) {
+      setUndoKnown(null);
+      setToast((e as Error).message);
+      return false;
+    }
+  };
+
   // Playback caught up with the chapter being browsed.
   useEffect(() => {
     if (viewIdx === chIdx) setViewIdx(null);
   }, [viewIdx, chIdx]);
 
-  // Keep the current sentence in view unless the reader scrolled or browsed away.
+  // Keep the current sentence pinned a third of the way down, so the page
+  // moves under it, unless the reader scrolled or browsed away.
   useEffect(() => {
-    if (!follow || viewIdx !== null || chapter?.idx !== chIdx) return;
-    readerRef.current?.querySelector(`[data-seq="${state.seq}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    const reader = readerRef.current;
+    const el = reader?.querySelector(`[data-seq="${state.seq}"]`);
+    if (!follow || viewIdx !== null || chapter?.idx !== chIdx || !reader || !el) return;
+    const top = reader.scrollTop + el.getBoundingClientRect().top - reader.getBoundingClientRect().top;
+    reader.scrollTo({ top: Math.max(0, top - reader.clientHeight * FOLLOW_ANCHOR), behavior: "smooth" });
   }, [state.seq, chapter, chIdx, follow, viewIdx]);
 
   // Jump to a note's sentence once its chapter is on screen.
@@ -110,9 +260,16 @@ export function Player({
 
   useEffect(() => {
     if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 1800);
+    // Long enough to reach the undo button when there is one.
+    const id = window.setTimeout(
+      () => {
+        setToast(null);
+        setUndoKnown(null);
+      },
+      undoKnown ? 8000 : 1800,
+    );
     return () => window.clearTimeout(id);
-  }, [toast]);
+  }, [toast, undoKnown]);
 
   useEffect(() => {
     if (!popup && !translating) return;
@@ -162,23 +319,35 @@ export function Player({
     const target = e.target as Element;
     window.setTimeout(() => {
       const sel = window.getSelection();
-      const text = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+      const text = sel && !sel.isCollapsed ? plainText(sel.getRangeAt(0).cloneContents()).trim() : "";
       if (sel && text) {
         const range = sel.getRangeAt(0);
         const node = range.startContainer;
         const el = (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>("[data-seq]");
         if (!el) return;
         const r = range.getBoundingClientRect();
-        setPopup({ kind: "selection", seq: Number(el.dataset.seq), text, x: r.left + r.width / 2, top: r.top, bottom: r.bottom });
+        const word = singleWord(text, el.dataset.lang) ?? undefined;
+        setPopup({ kind: "selection", seq: Number(el.dataset.seq), text, x: r.left + r.width / 2, top: r.top, bottom: r.bottom, word });
         return;
       }
       const el = target.closest<HTMLElement>("[data-seq]");
       if (!el) return setPopup(null);
       const seq = Number(el.dataset.seq);
+      const words = chapter?.paras.flatMap((p) => p.sentences).find((x) => x.seq === seq)?.words;
+      const hit = el.dataset.lang === "en" ? wordAt(clientX, clientY) : words ? jaWordAt(el, words, clientX, clientY) : null;
       setPopup((cur) =>
         cur?.kind === "sentence" && cur.seq === seq
           ? null
-          : { kind: "sentence", seq, text: el.textContent ?? "", x: clientX, top: clientY - 14, bottom: clientY + 14 },
+          : {
+              kind: "sentence",
+              seq,
+              text: plainText(el),
+              x: clientX,
+              top: clientY - 14,
+              bottom: clientY + 14,
+              word: hit?.word,
+              wordRange: hit?.range,
+            },
       );
     }, 0);
   };
@@ -194,9 +363,9 @@ export function Player({
     setPopup(null);
     // The paragraph around the text lets the model pick the right sense.
     const el = readerRef.current?.querySelector(`[data-seq="${p.seq}"]`);
-    const context = el?.closest("p, h2")?.textContent ?? "";
+    const context = plainText(el?.closest("p, h2"));
     setTranslating({ popup: p, result: null, error: null });
-    api.translate({ text: p.text, context, book: book.id, seq: p.seq }).then(
+    api.translate({ text: p.text, context, book: book.key, seq: p.seq }).then(
       (result) => setTranslating((t) => (t?.popup === p ? { ...t, result } : t)),
       (e: Error) => setTranslating((t) => (t?.popup === p ? { ...t, error: e.message } : t)),
     );
@@ -220,7 +389,7 @@ export function Player({
         await api.updateNote(id, text);
         setNotes((ns) => ns.map((n) => (n.id === id ? { ...n, note: text } : n)));
       } else {
-        const created = await api.addNote(book.id, { seq: editing.seq, quote: editing.quote, note: text });
+        const created = await api.addNote(book.key, { seq: editing.seq, quote: editing.quote, note: text });
         setNotes((ns) => [...ns, created].sort((a, b) => a.seq - b.seq || a.id - b.id));
       }
       setEditing(null);
@@ -324,10 +493,23 @@ export function Player({
           setFollow(false);
           setPopup(null);
         }}
+        onPointerDown={(e) => {
+          // Grabbing the scrollbar, which lies past the content width, is scrolling too.
+          const el = e.currentTarget;
+          if (e.clientX >= el.getBoundingClientRect().left + el.clientWidth) setFollow(false);
+        }}
       >
         <article className="page" onPointerUp={onPointerUp}>
           {chapter?.idx === shownIdx ? (
             chapter.paras.map((p, i) => {
+              if (p.kind === "image") {
+                const s = p.sentences[0];
+                return (
+                  <figure key={i} className="pic">
+                    <img src={api.imageUrl(book.key, s.text)} alt="" loading="lazy" />
+                  </figure>
+                );
+              }
               const content = p.sentences.map((s) => {
                 const cls = ["s"];
                 if (s.seq === state.seq) cls.push("on");
@@ -336,8 +518,25 @@ export function Player({
                 if (popup?.kind === "sentence" && popup.seq === s.seq) cls.push("picked");
                 return (
                   <span key={s.seq}>
-                    <span data-seq={s.seq} className={cls.join(" ")}>
-                      {s.text}
+                    <span data-seq={s.seq} data-lang={s.lang} lang={s.lang} className={cls.join(" ")}>
+                      {s.lang === "en"
+                        ? markWords(s.text, marks)
+                        : furigana && s.ruby
+                          ? s.ruby.map((part, k) =>
+                              part.hidden ? (
+                                <span key={k} hidden>
+                                  {part.text}
+                                </span>
+                              ) : part.rt ? (
+                                <ruby key={k}>
+                                  {part.text}
+                                  <rt>{part.rt}</rt>
+                                </ruby>
+                              ) : (
+                                part.text
+                              ),
+                            )
+                          : s.text}
                     </span>
                     {s.br ? <br /> : s.lang === "en" ? " " : null}
                   </span>
@@ -348,6 +547,7 @@ export function Player({
           ) : (
             <div className="center-note">加载中…</div>
           )}
+          {hpEnabled && chapter?.idx === shownIdx && hasEnglish && <ChapterReview bookKey={book.key} chapter={shownIdx} />}
         </article>
       </main>
 
@@ -356,6 +556,19 @@ export function Player({
           popup={popup}
           noted={notesBySeq.get(popup.seq)}
           canTranslate={settings.translate}
+          lookupWord={hpEnabled ? popup.word : undefined}
+          knownWord={hpEnabled && popup.word && marks.has(normalize(popup.word)) ? popup.word : undefined}
+          onKnown={() => {
+            const p = popup;
+            setPopup(null);
+            window.getSelection()?.removeAllRanges();
+            void markKnown(p.seq, p.word!, true);
+          }}
+          onLookup={() => {
+            setLookingUp(popup);
+            setPopup(null);
+            window.getSelection()?.removeAllRanges();
+          }}
           onTranslate={() => translate(popup)}
           onPlay={() => playFrom(popup.seq)}
           onCopy={() => void copy(popup.text)}
@@ -367,6 +580,23 @@ export function Player({
             setEditing({ seq: n.seq, quote: n.quote, note: n });
             setPopup(null);
           }}
+        />
+      )}
+
+      {lookingUp?.word && (
+        <LookupCard
+          bookKey={book.key}
+          seq={lookingUp.seq}
+          term={lookingUp.word}
+          anchor={lookingUp}
+          canExplain={settings.translate}
+          onExplain={() => {
+            const p = lookingUp;
+            setLookingUp(null);
+            translate({ ...p, text: p.word ?? p.text });
+          }}
+          onKnown={() => markKnown(lookingUp.seq, lookingUp.word!, true)}
+          onClose={() => setLookingUp(null)}
         />
       )}
 
@@ -391,7 +621,16 @@ export function Player({
         />
       )}
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && (
+        <div className="toast">
+          {toast}
+          {undoKnown && (
+            <button className="toast-action" onClick={() => void markKnown(undoKnown.seq, undoKnown.term, false)}>
+              撤销
+            </button>
+          )}
+        </div>
+      )}
 
       {away && (
         <button className="follow-btn" onClick={backToCurrent}>
@@ -400,7 +639,7 @@ export function Player({
       )}
 
       {panel && (
-        <SettingsPanel settings={settings} bookId={book.id} onChange={onSettingsChange} onClose={() => setPanel(false)} />
+        <SettingsPanel settings={settings} bookKey={book.key} onChange={onSettingsChange} onClose={() => setPanel(false)} />
       )}
 
       <footer className="controls">
@@ -515,6 +754,10 @@ function ActionMenu({
   popup,
   noted,
   canTranslate,
+  lookupWord,
+  knownWord,
+  onKnown,
+  onLookup,
   onTranslate,
   onPlay,
   onCopy,
@@ -524,6 +767,12 @@ function ActionMenu({
   popup: Popup;
   noted: Note[] | undefined;
   canTranslate: boolean;
+  /** Set when there is a word to look up and Happy Path is connected. */
+  lookupWord?: string;
+  /** Set when that word is underlined as not learned yet. */
+  knownWord?: string;
+  onKnown: () => void;
+  onLookup: () => void;
   onTranslate: () => void;
   onPlay: () => void;
   onCopy: () => void;
@@ -551,12 +800,23 @@ function ActionMenu({
       style={{ left: pos.left, top: pos.top }}
       onPointerUp={(e) => e.stopPropagation()}
     >
+      {lookupWord && (
+        <button role="menuitem" onClick={onLookup}>
+          <Icon name="book" /> 查词「{lookupWord}」
+        </button>
+      )}
+      {knownWord && (
+        <button role="menuitem" onClick={onKnown}>
+          <Icon name="check" /> 我认识「{knownWord}」
+        </button>
+      )}
       <button role="menuitem" onClick={onPlay}>
         <Icon name="play" /> 从这里播放
       </button>
-      {canTranslate && (
+      {/* A selected word goes to the dictionary above; the model is for sentences. */}
+      {canTranslate && !(lookupWord && popup.kind === "selection") && (
         <button role="menuitem" onClick={onTranslate}>
-          <Icon name="translate" /> 翻译
+          <Icon name="translate" /> {popup.kind === "sentence" ? "翻译这句" : "翻译"}
         </button>
       )}
       {noted?.length ? (

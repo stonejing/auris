@@ -1,7 +1,7 @@
 //! EPUB → chapters of plain-text blocks.
 //!
-//! Only body text is kept: navigation, footnote references and notes, ruby
-//! annotations, images and hidden elements are dropped here, before cleaning.
+//! Body text and images are kept: navigation, footnote references and notes,
+//! ruby annotations and hidden elements are dropped here, before cleaning.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 pub enum BlockKind {
     Heading,
     Para,
+    /// A picture; the block's text is its path inside the EPUB.
+    Image,
 }
 
 #[derive(Debug, Clone)]
 pub struct RawBlock {
     pub kind: BlockKind,
-    /// Whitespace-collapsed text; `\n` marks an explicit `<br>`.
+    /// Whitespace-collapsed text; `\n` marks an explicit `<br>`. For an image,
+    /// its path inside the EPUB.
     pub text: String,
 }
 
@@ -179,6 +182,12 @@ pub fn read(path: &Path) -> Result<Document> {
     Ok(Document { title, language, chapters })
 }
 
+/// A file inside the EPUB, such as an image a block names.
+pub fn resource(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    Zip::new(zip::ZipArchive::new(BufReader::new(file))?).bytes(name)
+}
+
 struct Zip {
     archive: zip::ZipArchive<BufReader<File>>,
     names: HashMap<String, String>,
@@ -194,6 +203,10 @@ impl Zip {
     }
 
     fn text(&mut self, name: &str) -> Result<String> {
+        Ok(decode(&self.bytes(name)?))
+    }
+
+    fn bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let actual = self
             .names
             .get(&name.to_lowercase())
@@ -201,7 +214,7 @@ impl Zip {
             .ok_or_else(|| anyhow!("{name} not in epub"))?;
         let mut bytes = Vec::new();
         self.archive.by_name(&actual)?.read_to_end(&mut bytes)?;
-        Ok(decode(&bytes))
+        Ok(bytes)
     }
 }
 
@@ -319,7 +332,7 @@ enum Event {
 const BR: char = '\u{2028}';
 
 const SKIP: &[&str] = &[
-    "head", "script", "style", "nav", "rt", "rp", "img", "svg", "math", "audio", "video", "object", "iframe", "noscript",
+    "head", "script", "style", "nav", "rt", "rp", "math", "audio", "video", "object", "iframe", "noscript",
     "title", "template",
 ];
 const BLOCKS: &[&str] = &[
@@ -333,6 +346,11 @@ struct Walker<'a> {
     events: Vec<Event>,
     buf: String,
     heading: bool,
+    /// Depth of `<b>`/`<strong>`, and the characters of the pending block
+    /// inside them: a short line all in bold is a subheading.
+    in_bold: u32,
+    bold_chars: usize,
+    block_chars: usize,
     in_link: u32,
     link_chars: usize,
     total_chars: usize,
@@ -347,6 +365,9 @@ impl<'a> Walker<'a> {
             events: Vec::new(),
             buf: String::new(),
             heading: false,
+            in_bold: 0,
+            bold_chars: 0,
+            block_chars: 0,
             in_link: 0,
             link_chars: 0,
             total_chars: 0,
@@ -359,14 +380,18 @@ impl<'a> Walker<'a> {
             Node::Text(t) => {
                 let n = t.chars().filter(|c| !c.is_whitespace()).count();
                 self.total_chars += n;
+                self.block_chars += n;
                 if self.in_link > 0 {
                     self.link_chars += n;
+                }
+                if self.in_bold > 0 {
+                    self.bold_chars += n;
                 }
                 self.buf.push_str(t);
             }
             Node::Element(e) => {
                 let name = e.name();
-                if SKIP.contains(&name) || is_note(e) || is_hidden(e) {
+                if SKIP.contains(&name) || is_note(e) || is_hidden(e) || is_boilerplate(e) {
                     return;
                 }
                 if (name == "sup" || name == "sub") && is_note_ref(node) {
@@ -388,6 +413,16 @@ impl<'a> Walker<'a> {
                     self.buf.push(BR);
                     return;
                 }
+                // `<img src>`, or `<svg><image xlink:href>` (common for covers).
+                if matches!(name, "img" | "image") {
+                    let src = e.attr("src").or_else(|| e.attrs().find(|(k, _)| k.ends_with("href")).map(|(_, v)| v));
+                    if let Some(src) = src.filter(|s| !s.starts_with("data:")) {
+                        self.flush();
+                        let (path, _) = resolve(&parent(self.path), src);
+                        self.events.push(Event::Block(RawBlock { kind: BlockKind::Image, text: path }));
+                    }
+                    return;
+                }
                 let block = BLOCKS.contains(&name);
                 if block {
                     self.flush();
@@ -399,11 +434,18 @@ impl<'a> Walker<'a> {
                 if link {
                     self.in_link += 1;
                 }
+                let bold = matches!(name, "b" | "strong");
+                if bold {
+                    self.in_bold += 1;
+                }
                 for child in node.children() {
                     self.walk(child);
                 }
                 if link {
                     self.in_link -= 1;
+                }
+                if bold {
+                    self.in_bold -= 1;
                 }
                 if block {
                     self.flush();
@@ -422,8 +464,15 @@ impl<'a> Walker<'a> {
             .collect::<Vec<_>>()
             .join("\n");
         self.buf.clear();
-        let kind = if self.heading { BlockKind::Heading } else { BlockKind::Para };
+        let bold_line = self.block_chars > 0
+            && self.bold_chars == self.block_chars
+            && self.block_chars <= 30
+            && !text.contains('\n')
+            && !text.trim_end().ends_with(['。', '！', '？', '：', '!', '?', ':', '.', '…']);
+        let kind = if (self.heading || bold_line) && !is_heading_misuse(&text) { BlockKind::Heading } else { BlockKind::Para };
         self.heading = false;
+        self.bold_chars = 0;
+        self.block_chars = 0;
         if !text.is_empty() {
             self.events.push(Event::Block(RawBlock { kind, text }));
         }
@@ -434,6 +483,12 @@ impl<'a> Walker<'a> {
         let blocks = self.events.iter().filter(|e| matches!(e, Event::Block(_))).count();
         blocks >= 5 && self.link_chars * 10 > self.total_chars * 6
     }
+}
+
+/// Some books set footnotes (`<h6>①…</h6>`) or whole paragraphs in heading
+/// tags for their look; those read as text, not as headings.
+fn is_heading_misuse(text: &str) -> bool {
+    text.starts_with(|c| ('①'..='⑳').contains(&c) || ('❶'..='❿').contains(&c)) || text.chars().count() > 60
 }
 
 fn epub_type(e: &scraper::node::Element) -> String {
@@ -447,6 +502,14 @@ fn epub_type(e: &scraper::node::Element) -> String {
 fn is_note(e: &scraper::node::Element) -> bool {
     let t = epub_type(e);
     ["noteref", "footnote", "endnote", "rearnote"].iter().any(|k| t.contains(k))
+}
+
+/// Project Gutenberg's notice at the start and licence at the end of every
+/// book (`<header id="pg-header">`, `<footer id="pg-footer">`, or `<div>`s in
+/// older files), all marked `pg-boilerplate`.
+fn is_boilerplate(e: &scraper::node::Element) -> bool {
+    e.has_class("pg-boilerplate", scraper::CaseSensitivity::AsciiCaseInsensitive)
+        || matches!(e.id(), Some("pg-header" | "pg-footer"))
 }
 
 fn is_hidden(e: &scraper::node::Element) -> bool {
@@ -493,6 +556,20 @@ mod tests {
     }
 
     #[test]
+    fn drops_project_gutenberg_boilerplate() {
+        let blocks = walk(
+            r##"<html><body><header class="pg-boilerplate pgheader" id="pg-header">
+              <h2 id="pg-header-heading">The Project Gutenberg eBook of Alice</h2>
+              <div>This eBook is for the use of anyone anywhere.</div></header>
+            <h1>Alice's Adventures in Wonderland</h1><p>Alice was beginning to get very tired.</p>
+            <div class="pg-boilerplate pgheader footer" id="pg-footer"><h2>THE FULL PROJECT GUTENBERG LICENSE</h2>
+              <p>To protect the Project Gutenberg mission…</p></div></body></html>"##,
+        );
+        let text: Vec<&str> = blocks.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(text, ["Alice's Adventures in Wonderland", "Alice was beginning to get very tired."]);
+    }
+
+    #[test]
     fn drops_notes_ruby_and_keeps_breaks() {
         let blocks = walk(
             r##"<html><body><h1>第一章</h1>
@@ -509,6 +586,30 @@ mod tests {
                 (BlockKind::Para, "他说：汉字 很好。".into()),
                 (BlockKind::Para, "床前明月光\n疑是地上霜".into()),
                 (BlockKind::Para, "He took the pass. See Chapter 2.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_images_and_demotes_notes_set_as_headings() {
+        let blocks = walk(
+            r##"<html><body><h2>第2章</h2><p>正文<img src="images/fig.jpg"/>继续</p>
+            <h6>①在这一点上，价值网的概念与多西的技术范式理论之间有异曲同工之妙。</h6>
+            <br/><u><b>价值的衡量标准</b></u><p><b>注意！</b></p><p>在<b>不同</b>的价值网</p>
+            <svg><image xlink:href="../cover.jpg"/></svg></body></html>"##,
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                (BlockKind::Heading, "第2章".into()),
+                (BlockKind::Para, "正文".into()),
+                (BlockKind::Image, "images/fig.jpg".into()),
+                (BlockKind::Para, "继续".into()),
+                (BlockKind::Para, "①在这一点上，价值网的概念与多西的技术范式理论之间有异曲同工之妙。".into()),
+                (BlockKind::Heading, "价值的衡量标准".into()),
+                (BlockKind::Para, "注意！".into()),
+                (BlockKind::Para, "在不同的价值网".into()),
+                (BlockKind::Image, "cover.jpg".into()),
             ]
         );
     }

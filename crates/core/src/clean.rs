@@ -10,10 +10,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::epub::{BlockKind, Document};
+use crate::epub::{BlockKind, Document, RawBlock, RawChapter};
 
 /// Bump when the output of this module changes, so imported books get re-processed.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,19 +67,34 @@ pub struct Chapter {
 }
 
 pub fn process(doc: &Document, book_lang: Lang) -> Vec<Chapter> {
+    let unwrapped;
+    let doc = match line_width(doc) {
+        Some(width) => {
+            unwrapped = unwrap_lines(doc, width);
+            &unwrapped
+        }
+        None => doc,
+    };
     let boilerplate = repeated_lines(doc);
+    // Sentence splitting is most of an import's time, and blocks are independent
+    // (per block rather than per chapter: some books are a few huge volumes).
+    let blocks: Vec<_> = doc.chapters.iter().flat_map(|ch| &ch.blocks).collect();
+    let mut split = par_map(&blocks, |block| {
+        if block.kind == BlockKind::Image {
+            // Shown, never spoken: the path stands in for the text.
+            let picture = Sentence { raw: block.text.clone(), tts: String::new(), lang: book_lang, line_end: false };
+            return Some(Para { kind: BlockKind::Image, sentences: vec![picture] });
+        }
+        if block.kind == BlockKind::Para && boilerplate.contains(block.text.trim()) {
+            return None;
+        }
+        let sentences = split_block(&block.text, book_lang);
+        (!sentences.is_empty()).then(|| Para { kind: block.kind, sentences })
+    })
+    .into_iter();
     let mut out = Vec::new();
     for (i, ch) in doc.chapters.iter().enumerate() {
-        let mut paras = Vec::new();
-        for block in &ch.blocks {
-            if block.kind == BlockKind::Para && boilerplate.contains(block.text.trim()) {
-                continue;
-            }
-            let sentences = split_block(&block.text, book_lang);
-            if !sentences.is_empty() {
-                paras.push(Para { kind: block.kind, sentences });
-            }
-        }
+        let paras: Vec<Para> = split.by_ref().take(ch.blocks.len()).flatten().collect();
         if paras.is_empty() {
             continue;
         }
@@ -88,12 +103,99 @@ pub fn process(doc: &Document, book_lang: Lang) -> Vec<Chapter> {
             .clone()
             .or_else(|| paras.iter().find(|p| p.kind == BlockKind::Heading).map(|p| joined(p)))
             .unwrap_or_else(|| {
-                let first: String = joined(&paras[0]).chars().take(16).collect();
+                let Some(text) = paras.iter().find(|p| p.kind != BlockKind::Image) else { return "插图".to_string() };
+                let first: String = joined(text).chars().take(16).collect();
                 if i == 0 { format!("开头 · {first}") } else { first }
             });
         split_huge(fix_cjk_spaces(&title), paras, &mut out);
     }
     out
+}
+
+/// Ends a paragraph: terminal punctuation, optionally followed by closing quotes.
+fn ends_paragraph(text: &str) -> bool {
+    let t = text.trim_end().trim_end_matches(|c| CLOSERS.contains(c));
+    t.ends_with(['。', '！', '？', '!', '?', '…', '.'])
+}
+
+/// EPUBs converted from PDF often keep every printed line as its own `<p>`, so
+/// each line would end a sentence. Returns the typical line width when most
+/// paragraphs of the book stop mid-sentence like that.
+fn line_width(doc: &Document) -> Option<usize> {
+    let mut lens: Vec<usize> = Vec::new();
+    let mut open = 0;
+    for b in doc.chapters.iter().flat_map(|c| &c.blocks) {
+        let n = b.text.chars().count();
+        if b.kind == BlockKind::Para && n >= 8 {
+            lens.push(n);
+            open += usize::from(!ends_paragraph(&b.text));
+        }
+    }
+    if lens.len() < 50 || open * 2 < lens.len() {
+        return None;
+    }
+    lens.sort_unstable();
+    Some(lens[lens.len() / 2])
+}
+
+/// Joins each full-width line that stops mid-sentence with the line after it.
+/// Short lines (headings, the last line of a paragraph) are left alone.
+fn unwrap_lines(doc: &Document, width: usize) -> Document {
+    let chapters = doc
+        .chapters
+        .iter()
+        .map(|ch| {
+            let mut blocks: Vec<RawBlock> = Vec::with_capacity(ch.blocks.len());
+            let mut open = false;
+            for b in &ch.blocks {
+                match blocks.last_mut() {
+                    Some(prev) if open && b.kind == BlockKind::Para => {
+                        if prev.text.ends_with('-') && b.text.starts_with(|c: char| c.is_lowercase()) {
+                            prev.text.pop();
+                        } else {
+                            prev.text.push(' ');
+                        }
+                        prev.text.push_str(&b.text);
+                    }
+                    _ => blocks.push(b.clone()),
+                }
+                open = b.kind == BlockKind::Para
+                    && b.text.chars().count() * 10 >= width * 7
+                    && !ends_paragraph(&b.text);
+            }
+            RawChapter { title: ch.title.clone(), blocks }
+        })
+        .collect();
+    Document { title: doc.title.clone(), language: doc.language.clone(), chapters }
+}
+
+/// `items.iter().map(f)` over all cores, in order. Workers take one item at a
+/// time, so a run of slow items does not leave the others idle.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        mine.push((i, f(item)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 const PART_SOFT: usize = 300;
@@ -161,7 +263,13 @@ pub fn split_block(text: &str, book_lang: Lang) -> Vec<Sentence> {
         let count = pieces.len();
         for (pi, raw) in pieces.into_iter().enumerate() {
             let lang = detect_lang(&raw).unwrap_or(book_lang);
-            let tts = to_tts(&raw, lang);
+            let mut tts = to_tts(&raw, lang);
+            // "1:1 In the beginning…": verse numbers stay on screen but are not read out.
+            if li == 0 && pi == 0 {
+                if let Some(text) = VERSE_NUMBER.captures(&tts).and_then(|c| c.get(1)) {
+                    tts = tts[text.start()..].to_string();
+                }
+            }
             out.push(Sentence { raw, tts, lang, line_end: pi + 1 == count && li + 1 < lines.len() });
         }
     }
@@ -341,6 +449,9 @@ static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-=_~*#.·。]{3,}|
 static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*|__|`|^#{1,6}\s+").unwrap());
 static EMPTY_BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)|（\s*）|\[\s*\]|【\s*】|《\s*》").unwrap());
 static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d)\s*[~～–—-]\s*(\d)").unwrap());
+/// A chapter:verse number opening a paragraph; group 1 is where its text begins.
+static VERSE_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*\d{1,3}:\d{1,3}\s+(["“‘'(]?\p{L})"#).unwrap());
 static EN_NOTE_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"([A-Za-z][.,;:!?"”’)])\d{1,3}\b"#).unwrap());
 static ZH_DASH:LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[—─]{1,2}").unwrap());
 
@@ -365,6 +476,8 @@ pub fn to_tts(raw: &str, lang: Lang) -> String {
 
     match lang {
         Lang::Zh | Lang::Ja => {
+            // Readings printed after the kanji (口笛(くちぶえ)) would be read twice.
+            s = crate::furigana::strip_readings(&s);
             s = RANGE.replace_all(&s, "${1}到${2}").into_owned();
             s = ZH_DASH.replace_all(&s, "，").into_owned();
             s = s.replace('&', "和");
@@ -445,6 +558,19 @@ mod tests {
         assert_eq!(to_tts("他①说②：**重点**😀", Lang::Zh), "他说：重点");
         assert_eq!(to_tts("１９９８～２００１年", Lang::Zh), "1998到2001年");
         assert_eq!(to_tts("我们——至少是我——不同意", Lang::Zh), "我们，至少是我，不同意");
+        assert_eq!(to_tts("口笛(くちぶえ)を吹( ふ )いている（ぼくは）", Lang::Ja), "口笛を吹いている（ぼくは）");
+    }
+
+    #[test]
+    fn verse_numbers_are_not_read_out() {
+        let s = split_block("1:2 And the earth was without form. And darkness was upon the deep.", Lang::En);
+        assert_eq!(s[0].raw, "1:2 And the earth was without form.");
+        assert_eq!(s[0].tts, "And the earth was without form.");
+        assert_eq!(s[1].tts, "And darkness was upon the deep.");
+        assert_eq!(split_block("50:10 “Behold,” he said.", Lang::En)[0].tts, "“Behold,” he said.");
+        assert_eq!(split_block("1:1 起初，神创造天地。", Lang::Zh)[0].tts, "起初，神创造天地。");
+        // A ratio or time with nothing after it is left alone.
+        assert_eq!(split_block("3:2", Lang::En)[0].tts, "3:2");
     }
 
     #[test]
@@ -452,6 +578,54 @@ mod tests {
         assert_eq!(to_tts("Fruits, e.g. apples & pears, 1990–1995.", Lang::En), "Fruits, for example apples and pears, 1990 to 1995.");
         assert_eq!(to_tts("He took the mountains.1", Lang::En), "He took the mountains.");
         assert_eq!(to_tts("In 1457 BCE, 3 men.", Lang::En), "In 1457 BCE, 3 men.");
+    }
+
+    fn doc(texts: &[(BlockKind, &str)]) -> Document {
+        let blocks = texts.iter().map(|(kind, t)| RawBlock { kind: *kind, text: t.to_string() }).collect();
+        Document { title: None, language: None, chapters: vec![RawChapter { title: None, blocks }] }
+    }
+
+    #[test]
+    fn joins_lines_of_pdf_conversions() {
+        let mut lines = vec![(BlockKind::Heading, "第1章 源源不断的猴子")];
+        for _ in 0..30 {
+            lines.extend([
+                (BlockKind::Para, "我坐在桌上，注意到公文包已经打开，所有的"),
+                (BlockKind::Para, "猴子全部跑了出来。我一共有60只猴子。桌面摆不"),
+                (BlockKind::Para, "下这些猴子。"),
+                (BlockKind::Para, "谁是“你知道的那些人”？他们就是任何可以"),
+                (BlockKind::Para, "造就或打断我工作重要领域的人，“门户紧闭策略”"),
+                (BlockKind::Para, "只是空中楼阁"),
+            ]);
+        }
+        let chapters = process(&doc(&lines), Lang::Zh);
+        let paras: Vec<String> = chapters[0].paras.iter().map(joined).collect();
+        assert_eq!(paras[0], "第1章源源不断的猴子");
+        assert_eq!(paras[1], "我坐在桌上，注意到公文包已经打开，所有的猴子全部跑了出来。我一共有60只猴子。桌面摆不下这些猴子。");
+        assert_eq!(paras[2], "谁是“你知道的那些人”？他们就是任何可以造就或打断我工作重要领域的人，“门户紧闭策略”只是空中楼阁");
+        assert_eq!(paras.len(), 1 + 30 * 2);
+    }
+
+    #[test]
+    fn keeps_normal_paragraphs() {
+        let lines: Vec<_> = (0..60).map(|_| (BlockKind::Para, "一个正常的段落，以句号结尾。")).collect();
+        assert!(line_width(&doc(&lines)).is_none());
+    }
+
+    /// `AURIS_EPUB=path cargo test -p auris-core dump_epub -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_epub() {
+        let path = std::env::var("AURIS_EPUB").unwrap();
+        let doc = crate::epub::read(path.as_ref()).unwrap();
+        println!("hard-wrapped line width: {:?}", line_width(&doc));
+        let chapters = process(&doc, Lang::Zh);
+        for ch in chapters.iter().take(12) {
+            println!("## {} ({} paras)", ch.title, ch.paras.len());
+        }
+        for p in chapters.iter().flat_map(|c| &c.paras).skip(150).take(12) {
+            println!("¶ {}", p.sentences.iter().map(|s| s.raw.as_str()).collect::<Vec<_>>().join(" | "));
+        }
     }
 
     #[test]

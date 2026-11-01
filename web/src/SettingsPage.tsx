@@ -1,13 +1,25 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { api, type ConfigPatch, type ConfigView, type Lang, type SettingsView, type TestResult } from "./api";
+import {
+  api,
+  type ConfigPatch,
+  type ConfigView,
+  type Lang,
+  type LibrariesView,
+  type LibraryInfo,
+  type SettingsView,
+  type TestResult,
+} from "./api";
+import { marksEnabled, setMarksEnabled } from "./HappyPath";
+import { furiganaEnabled, setFuriganaEnabled } from "./prefs";
 import { Icon } from "./icons";
 
 const SECTIONS = [
   { id: "voice", label: "朗读与声音" },
+  { id: "reading", label: "阅读" },
   { id: "library", label: "书库" },
   { id: "translate", label: "翻译" },
-  { id: "azure", label: "Azure 语音" },
-  { id: "narrator", label: "精品朗读" },
+  { id: "happypath", label: "Happy Path" },
+  { id: "lark", label: "语音服务" },
   { id: "network", label: "局域网访问" },
   { id: "storage", label: "存储与缓存" },
   { id: "about", label: "关于" },
@@ -113,18 +125,35 @@ export function SettingsPage({
           )}
         </Section>
 
+        <Section id="reading" title="阅读" desc="只影响这台设备上的显示。">
+          <ReadingSettings />
+        </Section>
+
         {cfg && (
           <>
-            <Section id="library" title="书库" desc="Auris 只读取 Calibre 书库，从不修改它。">
-              <LibrarySettings cfg={cfg} save={save} onToast={setToast} />
+            <Section id="library" title="书库" desc="可以添加多个 Calibre 书库，书库里的书会合在一起显示。Auris 只读取书库，从不修改它。改动立即生效。">
+              <LibrarySettings
+                cfg={cfg}
+                save={save}
+                onToast={setToast}
+                onLibraries={(v) => setCfg((c) => (c ? { ...c, libraries: v.libraries } : c))}
+              />
             </Section>
             <Section id="translate" title="翻译" desc="划词翻译用 Gemini。结果缓存在本地，同一段只请求一次。保存后立即生效。">
               <TranslateSettings cfg={cfg} save={save} />
             </Section>
-            <Section id="azure" title="Azure 语音" desc="可选。微软官方的神经语音接口，按量计费，有免费额度。重启后生效。">
-              <AzureSettings cfg={cfg} save={save} />
+            <Section
+              id="happypath"
+              title="Happy Path 生词本"
+              desc="英文书里点一个词，连同它所在的那一句交给 Happy Path：当场看释义，词进入复习队列。只发送这个词和这一句。保存后立即生效。"
+            >
+              <HappyPathSettings cfg={cfg} save={save} />
             </Section>
-            <Section id="narrator" title="精品朗读（CosyVoice）" desc="本地 CosyVoice 服务在后台为整本书预先生成更自然的朗读。重启后生效。">
+            <Section
+              id="lark"
+              title="语音服务（Lark）"
+              desc="所有声音都由本机的 Lark 语音服务提供：Edge 语音边听边生成，精品朗读用 CosyVoice 在后台为整本书预先生成。重启后生效。"
+            >
               <NarratorSettings cfg={cfg} save={save} />
             </Section>
             <Section id="network" title="局域网访问" desc="打开后，同一网络里的手机可以用浏览器听书。重启后生效。">
@@ -168,7 +197,7 @@ function Row({ label, hint, children }: { label: string; hint?: ReactNode; child
 
 type Save = (patch: ConfigPatch, done?: string) => Promise<boolean>;
 
-function TestButton({ what }: { what: "gemini" | "azure" | "cosyvoice" }) {
+function TestButton({ what }: { what: "gemini" | "lark" | "happypath" }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
   const run = async () => {
@@ -263,10 +292,25 @@ function VoiceSettings({
           onChange={(e) => onChange({ rate: Number(e.target.value) })}
         />
       </Row>
-      <Row label="优先播放精品朗读" hint="已用 CosyVoice 生成的句子用它播放，其余用上面的声音">
+      <Row label="优先播放精品朗读" hint="已用 CosyVoice 预生成的句子用它播放，其余用上面的声音">
         <Toggle checked={settings.settings.narrated} onChange={(v) => onChange({ narrated: v })} />
       </Row>
     </>
+  );
+}
+
+function ReadingSettings() {
+  const [furigana, setFurigana] = useState(furiganaEnabled);
+  return (
+    <Row label="日语汉字注音" hint="在日语汉字上方显示假名读音。书里自带读音的用书里的，其余由词典自动标注，人名和生僻词偶尔会错">
+      <Toggle
+        checked={furigana}
+        onChange={(v) => {
+          setFuriganaEnabled(v);
+          setFurigana(v);
+        }}
+      />
+    </Row>
   );
 }
 
@@ -279,10 +323,40 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
   );
 }
 
-function LibrarySettings({ cfg, save, onToast }: { cfg: ConfigView; save: Save; onToast: (m: string) => void }) {
-  const [library, setLibrary] = useState(cfg.library);
+function LibrarySettings({
+  cfg,
+  save,
+  onToast,
+  onLibraries,
+}: {
+  cfg: ConfigView;
+  save: Save;
+  onToast: (m: string) => void;
+  onLibraries: (v: LibrariesView) => void;
+}) {
   const [calibre, setCalibre] = useState(cfg.calibre_dir ?? "");
+  const [newPath, setNewPath] = useState("");
+  const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
+
+  /** Runs a library change; returns whether it worked. */
+  const change = async (op: () => Promise<LibrariesView>, done: string): Promise<boolean> => {
+    setBusy(true);
+    try {
+      onLibraries(await op());
+      onToast(done);
+      return true;
+    } catch (e) {
+      onToast((e as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = async () => {
+    if (await change(() => api.addLibrary(newPath.trim()), "书库已添加")) setNewPath("");
+  };
 
   const rescan = async () => {
     setScanning(true);
@@ -298,25 +372,28 @@ function LibrarySettings({ cfg, save, onToast }: { cfg: ConfigView; save: Save; 
 
   return (
     <>
-      <Row
-        label="Calibre 书库"
-        hint={
-          cfg.library_ok ? (
-            <Status ok text={`${cfg.books} 本书，其中 ${cfg.importable} 本可以听`} />
-          ) : (
-            <Status ok={false} text="找不到 metadata.db" />
-          )
-        }
-      >
+      {cfg.libraries.map((lib) => (
+        <LibraryRow key={lib.id} lib={lib} busy={busy} change={change} />
+      ))}
+      {cfg.libraries.length === 0 && (
+        <Row label="Calibre 书库" hint={<Status ok={false} text="还没有书库" />}>
+          <span className="muted small">在下面填写书库文件夹</span>
+        </Row>
+      )}
+      <Row label="添加书库" hint="Calibre 书库文件夹，也就是放 metadata.db 的那个">
         <div className="inline">
-          <input className="text" value={library} onChange={(e) => setLibrary(e.target.value)} spellCheck={false} />
-          <button className="btn" disabled={library === cfg.library} onClick={() => void save({ library })}>
-            保存
+          <input
+            className="text"
+            value={newPath}
+            placeholder="例如 D:\Books\English"
+            onChange={(e) => setNewPath(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && newPath.trim() && void add()}
+            spellCheck={false}
+          />
+          <button className="btn" disabled={busy || !newPath.trim()} onClick={() => void add()}>
+            添加
           </button>
         </div>
-        <button className="btn-text small-btn" onClick={() => void save({ library: "" }, "已改回 Calibre 当前使用的书库")}>
-          使用 Calibre 当前的书库
-        </button>
       </Row>
       <Row label="ebook-convert 位置" hint="Calibre 安装目录，用来把 MOBI / AZW3 转成 EPUB">
         <div className="inline">
@@ -338,6 +415,79 @@ function LibrarySettings({ cfg, save, onToast }: { cfg: ConfigView; save: Save; 
         </button>
       </Row>
     </>
+  );
+}
+
+function LibraryRow({
+  lib,
+  busy,
+  change,
+}: {
+  lib: LibraryInfo;
+  busy: boolean;
+  change: (op: () => Promise<LibrariesView>, done: string) => Promise<boolean>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(lib.name);
+  const [path, setPath] = useState(lib.path);
+
+  useEffect(() => {
+    setName(lib.name);
+    setPath(lib.path);
+  }, [lib.name, lib.path]);
+
+  const saveEdit = async () => {
+    const edit = { name: name !== lib.name ? name : undefined, path: path !== lib.path ? path : undefined };
+    if ((edit.name === undefined && edit.path === undefined) || (await change(() => api.editLibrary(lib.id, edit), "已保存"))) {
+      setEditing(false);
+    }
+  };
+
+  const remove = () => {
+    const msg = `从 Auris 移除「${lib.name}」？\n\n只是不再显示它的书，Calibre 书库本身不受影响。收听进度和笔记会保留，以后重新添加这个文件夹就能恢复。`;
+    if (window.confirm(msg)) void change(() => api.removeLibrary(lib.id), "书库已移除");
+  };
+
+  const status = lib.ok ? (
+    <Status ok text={`${lib.books} 本书，其中 ${lib.importable} 本可以听`} />
+  ) : (
+    <Status ok={false} text="找不到 metadata.db" />
+  );
+
+  if (editing) {
+    return (
+      <Row label="编辑书库" hint={status}>
+        <div className="inline">
+          <input className="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="名称" aria-label="书库名称" />
+        </div>
+        <div className="inline">
+          <input className="text" value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} aria-label="书库文件夹" />
+        </div>
+        <div className="inline">
+          <button className="btn" disabled={busy} onClick={() => void saveEdit()}>
+            保存
+          </button>
+          <button className="btn-text" onClick={() => setEditing(false)}>
+            取消
+          </button>
+        </div>
+      </Row>
+    );
+  }
+  return (
+    <Row label={lib.name} hint={status}>
+      <div className="lib-path muted small" title={lib.path}>
+        {lib.path}
+      </div>
+      <div className="inline">
+        <button className="btn-text small-btn" onClick={() => setEditing(true)}>
+          重命名或换文件夹
+        </button>
+        <button className="btn-text small-btn danger" disabled={busy} onClick={remove}>
+          移除
+        </button>
+      </div>
+    </Row>
   );
 }
 
@@ -392,35 +542,51 @@ function TranslateSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
   );
 }
 
-function AzureSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
+function HappyPathSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
+  const [url, setUrl] = useState(cfg.happypath_url);
   const [key, setKey] = useState("");
-  const [region, setRegion] = useState(cfg.azure_region);
-  const dirty = key.trim() !== "" || (cfg.azure.configured && region !== cfg.azure_region);
+  const [marks, setMarks] = useState(marksEnabled);
+  const dirty = key.trim() !== "" || (cfg.happypath.configured && url !== cfg.happypath_url);
 
   const submit = async () => {
-    const patch: ConfigPatch = { azure_region: region };
-    if (key.trim()) patch.azure_key = key;
+    const patch: ConfigPatch = { happypath_url: url };
+    if (key.trim()) patch.happypath_key = key;
     if (await save(patch)) setKey("");
   };
 
   return (
     <>
-      <Row label="状态">
-        <Status ok={cfg.azure.configured} text={cfg.azure.configured ? `已配置 · ${cfg.azure_region}` : "未配置"} />
+      <Row label="状态" hint={cfg.happypath_pending > 0 ? `${cfg.happypath_pending} 个词还没送达，连上后自动补发` : undefined}>
+        <Status ok={cfg.happypath.configured} text={cfg.happypath.configured ? "已连接" : "未连接"} />
       </Row>
-      <Row label="密钥">
-        <SecretInput value={key} onChange={setKey} configured={cfg.azure.configured} hint={cfg.azure.hint} />
+      <Row label="地址" hint="Happy Path 的 API 地址（含 /api/v1）。它在 Mac 上，这台电脑需要加入同一个 Tailscale 网络。">
+        <input
+          className="text"
+          value={url}
+          placeholder="https://retroword.stonejing.com/api/v1"
+          onChange={(e) => setUrl(e.target.value)}
+          spellCheck={false}
+        />
       </Row>
-      <Row label="区域" hint="Azure 资源所在区域，例如 eastasia、japaneast">
-        <input className="text" value={region} placeholder="eastasia" onChange={(e) => setRegion(e.target.value)} spellCheck={false} />
+      <Row label="密钥" hint="在 Happy Path「设置 → 连接插件与桌面宠物」创建，以 hp_ 开头，只显示一次">
+        <SecretInput value={key} onChange={setKey} configured={cfg.happypath.configured} hint={cfg.happypath.hint} />
+      </Row>
+      <Row label="标出没学过的词" hint="打开英文章节时，在“没学过 / 正在学”的词下加一条浅色下划线（仅本设备）">
+        <Toggle
+          checked={marks}
+          onChange={(v) => {
+            setMarks(v);
+            setMarksEnabled(v);
+          }}
+        />
       </Row>
       <div className="set-actions">
-        {cfg.azure.configured && (
-          <button className="btn-text danger" onClick={() => void save({ azure_key: "" }, "已移除 Azure")}>
-            移除
+        {cfg.happypath.configured && (
+          <button className="btn-text danger" onClick={() => void save({ happypath_key: "" }, "已断开 Happy Path")}>
+            断开
           </button>
         )}
-        <TestButton what="azure" />
+        <TestButton what="happypath" />
         <button className="btn" disabled={!dirty} onClick={() => void submit()}>
           保存
         </button>
@@ -430,25 +596,25 @@ function AzureSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
 }
 
 function NarratorSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
-  const [url, setUrl] = useState(cfg.cosy_url);
-  const [voice, setVoice] = useState(cfg.cosy_voice);
-  const [style, setStyle] = useState(cfg.cosy_style);
-  const dirty = url !== cfg.cosy_url || voice !== cfg.cosy_voice || style !== cfg.cosy_style;
+  const [url, setUrl] = useState(cfg.lark_url);
+  const [voice, setVoice] = useState(cfg.narrator_voice);
+  const [style, setStyle] = useState(cfg.narrator_style);
+  const dirty = url !== cfg.lark_url || voice !== cfg.narrator_voice || style !== cfg.narrator_style;
 
   return (
     <>
-      <Row label="服务地址">
+      <Row label="服务地址" hint={<>默认 http://127.0.0.1:9233；没启动时运行 D:\Code\project\lark\start.ps1</>}>
         <input className="text" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} />
       </Row>
-      <Row label="声音" hint="服务 voices 文件夹里的声音名">
+      <Row label="精品朗读声音" hint="Lark 的 voices 文件夹里的声音名">
         <input className="text" value={voice} onChange={(e) => setVoice(e.target.value)} spellCheck={false} />
       </Row>
       <Row label="朗读风格" hint="给模型的语气指令；改了以后已生成的音频不再复用">
         <textarea className="text" rows={2} value={style} onChange={(e) => setStyle(e.target.value)} />
       </Row>
       <div className="set-actions">
-        <TestButton what="cosyvoice" />
-        <button className="btn" disabled={!dirty} onClick={() => void save({ cosy_url: url, cosy_voice: voice, cosy_style: style })}>
+        <TestButton what="lark" />
+        <button className="btn" disabled={!dirty} onClick={() => void save({ lark_url: url, narrator_voice: voice, narrator_style: style })}>
           保存
         </button>
       </div>
