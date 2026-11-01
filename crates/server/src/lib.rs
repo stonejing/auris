@@ -17,7 +17,7 @@ use auris_core::import;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
@@ -174,6 +174,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/books/{lib}/{id}/chapters/{idx}", get(chapter))
         .route("/books/{lib}/{id}/tts/{seq}", get(tts_clip))
         .route("/books/{lib}/{id}/progress", get(get_progress).put(put_progress))
+        .route("/books/{lib}/{id}/rate", put(put_book_rate))
         .route("/books/{lib}/{id}/notes", get(list_notes).post(add_note))
         .route("/books/{lib}/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
@@ -270,14 +271,19 @@ struct BookDetail {
     #[serde(flatten)]
     view: BookView,
     description: Vec<String>,
+    /// The book's own speaking rate; null follows the settings.
+    rate: Option<f64>,
 }
 
 async fn book_detail(State(s): S, Path(p): KeyPath) -> ApiResult<BookDetail> {
     let key = key(p);
     let book = s.book(&key)?;
     let description = s.library(&key.lib)?.description(key.id)?;
-    let progress = s.store.lock().unwrap().progress(&key)?;
-    Ok(Json(BookDetail { view: BookView::new(book, progress), description }))
+    let (progress, rate) = {
+        let store = s.store.lock().unwrap();
+        (store.progress(&key)?, store.book_rate(&key)?)
+    };
+    Ok(Json(BookDetail { view: BookView::new(book, progress), description, rate }))
 }
 
 async fn cover(State(s): S, Path(p): KeyPath) -> Result<Response, ApiError> {
@@ -446,6 +452,20 @@ struct ProgressBody {
 
 async fn put_progress(State(s): S, Path(p): KeyPath, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
     s.store.lock().unwrap().set_progress(&key(p), body.seq)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RateBody {
+    /// null goes back to the rate in the settings.
+    rate: Option<f64>,
+}
+
+async fn put_book_rate(State(s): S, Path(p): KeyPath, Json(body): Json<RateBody>) -> Result<StatusCode, ApiError> {
+    if body.rate.is_some_and(|r| !(0.25..=4.0).contains(&r)) {
+        return Err(ApiError::unprocessable("rate must be between 0.25 and 4"));
+    }
+    s.store.lock().unwrap().set_book_rate(&key(p), body.rate)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

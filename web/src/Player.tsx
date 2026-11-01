@@ -107,12 +107,15 @@ export function Player({
   book,
   settings,
   onSettingsChange,
+  onBookRateChange,
   onBack,
 }: {
   engine: Engine;
   book: BookDetail;
   settings: SettingsView;
   onSettingsChange: (patch: Partial<SettingsView["settings"]>) => void;
+  /** This book's own rate; null follows the default. */
+  onBookRateChange: (rate: number | null) => void;
   onBack: () => void;
 }) {
   const state = useSyncExternalStore(engine.subscribe, engine.getState);
@@ -412,7 +415,7 @@ export function Player({
 
   const changeRate = (delta: number) => {
     const rate = Math.round(Math.min(3, Math.max(0.5, state.rate + delta)) * 10) / 10;
-    onSettingsChange({ rate });
+    onBookRateChange(rate);
   };
 
   const total = engine.outline.total;
@@ -639,7 +642,14 @@ export function Player({
       )}
 
       {panel && (
-        <SettingsPanel settings={settings} bookKey={book.key} onChange={onSettingsChange} onClose={() => setPanel(false)} />
+        <SettingsPanel
+          settings={settings}
+          bookKey={book.key}
+          bookRate={book.rate}
+          onBookRateChange={onBookRateChange}
+          onChange={onSettingsChange}
+          onClose={() => setPanel(false)}
+        />
       )}
 
       <footer className="controls">
@@ -678,7 +688,9 @@ export function Player({
             <button className="icon-btn small" onClick={() => changeRate(-0.1)} aria-label="减速">
               −
             </button>
-            <span className="rate-value">{state.rate.toFixed(1)}×</span>
+            <span className="rate-value" title={book.rate === null ? "跟随默认语速" : "本书语速"}>
+              {state.rate.toFixed(1)}×
+            </span>
             <button className="icon-btn small" onClick={() => changeRate(0.1)} aria-label="加速">
               +
             </button>

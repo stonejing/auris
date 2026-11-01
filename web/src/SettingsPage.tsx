@@ -282,7 +282,7 @@ function VoiceSettings({
           </Row>
         );
       })}
-      <Row label="语速" hint={`${settings.settings.rate.toFixed(1)}×`}>
+      <Row label="默认语速" hint={`${settings.settings.rate.toFixed(1)}× · 单独调过语速的书保持自己的语速`}>
         <input
           type="range"
           min={0.5}

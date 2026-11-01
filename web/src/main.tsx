@@ -64,7 +64,7 @@ function App() {
           if (loading.current !== bookKey) return;
           loading.current = null;
           sessionRef.current?.engine.destroy();
-          const next = { book, engine: new Engine(bookKey, outline, book.progress?.seq ?? 0, s.settings.rate) };
+          const next = { book, engine: new Engine(bookKey, outline, book.progress?.seq ?? 0, book.rate ?? s.settings.rate) };
           sessionRef.current = next;
           setSession(next);
           setSettings(s);
@@ -104,11 +104,27 @@ function App() {
       api.saveSettings(next.settings).catch(() => undefined);
       return next;
     });
-    const engine = sessionRef.current?.engine;
-    if (!engine) return;
-    if (patch.rate !== undefined) engine.setRate(patch.rate);
-    else engine.resetVoices();
+    const cur = sessionRef.current;
+    if (!cur) return;
+    // A book with its own rate keeps it when the default changes.
+    if (patch.rate !== undefined) {
+      if (cur.book.rate === null) cur.engine.setRate(patch.rate);
+    } else cur.engine.resetVoices();
   }, []);
+
+  /** The open book's own rate; null goes back to the default in the settings. */
+  const changeBookRate = useCallback(
+    (rate: number | null) => {
+      const cur = sessionRef.current;
+      if (!cur) return;
+      const next = { ...cur, book: { ...cur.book, rate } };
+      sessionRef.current = next;
+      setSession(next);
+      cur.engine.setRate(rate ?? settings?.settings.rate ?? 1);
+      api.saveBookRate(cur.book.key, rate).catch(() => undefined);
+    },
+    [settings],
+  );
 
   const closeSession = useCallback(() => {
     sessionRef.current?.engine.destroy();
@@ -135,6 +151,7 @@ function App() {
         book={session.book}
         settings={settings}
         onSettingsChange={changeSettings}
+        onBookRateChange={changeBookRate}
         onBack={goLibrary}
       />
     );

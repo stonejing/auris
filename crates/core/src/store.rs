@@ -116,6 +116,8 @@ CREATE TABLE IF NOT EXISTS hp_pending(
   id INTEGER PRIMARY KEY AUTOINCREMENT, signal TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pregen(
   lib TEXT NOT NULL, book INTEGER NOT NULL, added_at TEXT NOT NULL, done_at TEXT, PRIMARY KEY(lib, book));
+CREATE TABLE IF NOT EXISTS book_rates(
+  lib TEXT NOT NULL, book INTEGER NOT NULL, rate REAL NOT NULL, PRIMARY KEY(lib, book));
 ";
 
 /// `PRAGMA user_version` once books are keyed by library.
@@ -443,6 +445,25 @@ impl Store {
         Ok(())
     }
 
+    /// The book's own speaking rate; `None` follows [`Settings::rate`].
+    pub fn book_rate(&self, book: &BookKey) -> Result<Option<f64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT rate FROM book_rates WHERE lib = ?1 AND book = ?2", params![book.lib, book.id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_book_rate(&self, book: &BookKey, rate: Option<f64>) -> Result<()> {
+        match rate {
+            Some(rate) => self.conn.execute(
+                "INSERT INTO book_rates VALUES (?1, ?2, ?3) ON CONFLICT(lib, book) DO UPDATE SET rate = ?3",
+                params![book.lib, book.id, rate],
+            )?,
+            None => self.conn.execute("DELETE FROM book_rates WHERE lib = ?1 AND book = ?2", params![book.lib, book.id])?,
+        };
+        Ok(())
+    }
+
     pub fn notes(&self, book: &BookKey) -> Result<Vec<Note>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, seq, quote, note, created_at FROM notes WHERE lib = ?1 AND book = ?2 ORDER BY seq, id",
@@ -530,6 +551,12 @@ mod tests {
         // The same Calibre id in another library is another book.
         assert!(store.progress(&other).unwrap().is_none());
         assert!(store.outline(&other).unwrap().is_empty());
+        store.set_book_rate(&k, Some(1.3)).unwrap();
+        store.set_book_rate(&k, Some(1.5)).unwrap();
+        assert_eq!(store.book_rate(&k).unwrap(), Some(1.5));
+        assert_eq!(store.book_rate(&other).unwrap(), None);
+        store.set_book_rate(&k, None).unwrap();
+        assert_eq!(store.book_rate(&k).unwrap(), None);
         let n = store.add_note(&k, 1, "世界！", "好句").unwrap();
         assert!(store.update_note(n.id, "改过").unwrap());
         assert_eq!(store.notes(&k).unwrap()[0].note, "改过");

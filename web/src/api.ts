@@ -29,6 +29,8 @@ export interface Book {
 
 export interface BookDetail extends Book {
   description: string[];
+  /** The book's own speaking rate; null follows the settings. */
+  rate: number | null;
 }
 
 export interface ChapterInfo {
@@ -317,6 +319,7 @@ export const api = {
   chapter: (key: string, idx: number) => request<ChapterView>(`/books/${key}/chapters/${idx}`),
   clip: (key: string, seq: number) => request<Clip>(`/books/${key}/tts/${seq}`),
   saveProgress: (key: string, seq: number) => put(`/books/${key}/progress`, { seq }),
+  saveBookRate: (key: string, rate: number | null) => put(`/books/${key}/rate`, { rate }),
   settings: () => request<SettingsView>("/settings"),
   saveSettings: (s: Settings) => put("/settings", s),
   notes: (key: string) => request<Note[]>(`/books/${key}/notes`),

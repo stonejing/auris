@@ -7,16 +7,22 @@ const LANG_LABEL: Record<Lang, string> = { zh: "中文", en: "English", ja: "日
 export function SettingsPanel({
   settings,
   bookKey,
+  bookRate,
+  onBookRateChange,
   onChange,
   onClose,
 }: {
   settings: SettingsView;
   /** The open book, for its whole-book narration. */
   bookKey?: string;
+  /** The open book's own rate; null follows the default. */
+  bookRate: number | null;
+  onBookRateChange: (rate: number | null) => void;
   onChange: (patch: Partial<SettingsView["settings"]>) => void;
   onClose: () => void;
 }) {
   const key = (l: Lang) => `voice_${l}` as const;
+  const rate = bookRate ?? settings.settings.rate;
   return (
     <div className="panel" role="dialog" aria-label="声音与语速">
       <div className="panel-head">
@@ -45,16 +51,17 @@ export function SettingsPanel({
         );
       })}
       <label className="field">
-        <span>语速 {settings.settings.rate.toFixed(1)}×</span>
-        <input
-          type="range"
-          min={0.5}
-          max={3}
-          step={0.1}
-          value={settings.settings.rate}
-          onChange={(e) => onChange({ rate: Number(e.target.value) })}
-        />
+        <span>
+          本书语速 {rate.toFixed(1)}×
+          {bookRate === null ? <span className="muted small">（跟随默认）</span> : null}
+        </span>
+        <input type="range" min={0.5} max={3} step={0.1} value={rate} onChange={(e) => onBookRateChange(Number(e.target.value))} />
       </label>
+      {bookRate !== null && (
+        <button className="btn-text" onClick={() => onBookRateChange(null)}>
+          恢复默认语速（{settings.settings.rate.toFixed(1)}×）
+        </button>
+      )}
       <p className="muted small">每句话按其语言自动选择声音。声音由本机的 Lark 语音服务提供，Edge 语音需要联网。</p>
       <label className="check">
         <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
