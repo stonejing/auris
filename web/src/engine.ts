@@ -25,6 +25,8 @@ const PREFETCH = 4;
 const WORD_TICK_MS = 50;
 /** Pausing turns the voice down over this long instead of cutting it off. */
 const FADE_MS = 400;
+/** How far a resume steps back, in seconds. */
+const RESUME_BACK_S = 0.3;
 
 /**
  * Sentence-by-sentence playback: each sentence is its own clip, fetched from
@@ -159,7 +161,10 @@ export class Engine {
   }
 
   /** Jumps to `seq` (or the next speakable sentence after it) and plays. */
-  async play(seq = this.state.seq) {
+  /** Plays from sentence `seq`; with no `seq`, carries on from where it was paused. */
+  async play(at?: number) {
+    if (at === undefined && this.resume()) return;
+    const seq = at ?? this.state.seq;
     const token = ++this.token;
     this.set({ playing: true, loading: true, error: null });
     try {
@@ -187,6 +192,32 @@ export class Engine {
       if (token !== this.token) return;
       this.set({ playing: false, loading: false, error: e instanceof Error ? e.message : String(e) });
     }
+  }
+
+  /**
+   * Continues the paused sentence mid-way instead of starting it over. Only
+   * when the audio still holds that sentence (not after a seek or a voice change).
+   */
+  private resume(): boolean {
+    const audio = this.audio;
+    if (this.state.playing || this.timing?.seq !== this.state.seq || !audio.src || audio.ended || audio.currentTime === 0) {
+      return false;
+    }
+    const token = ++this.token;
+    this.cancelFade();
+    // A moment back, so the word cut off by the pause is heard whole.
+    audio.currentTime = Math.max(0, audio.currentTime - RESUME_BACK_S);
+    this.set({ playing: true, loading: false, error: null });
+    audio.play().then(
+      () => {
+        if (token === this.token) this.followWords();
+      },
+      () => {
+        // The browser refused (autoplay rules, a lost clip): start the sentence afresh.
+        if (token === this.token) void this.play(this.state.seq);
+      },
+    );
+    return true;
   }
 
   pause() {
@@ -285,6 +316,8 @@ export class Engine {
   resetVoices() {
     this.clips.clear();
     if (this.state.playing) void this.play(this.state.seq);
+    // Paused: the next play starts over in the new voice rather than resuming the old one.
+    else this.timing = null;
   }
 
   setRate(rate: number) {

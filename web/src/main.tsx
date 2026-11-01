@@ -217,7 +217,8 @@ function MediaControls({ session }: { session: Session }) {
       if (t instanceof HTMLInputElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
       if (e.code === "Space") {
         e.preventDefault();
-        engine.toggle();
+        // Held down, the key repeats: one press is one toggle.
+        if (!e.repeat) engine.toggle();
       } else if (e.key === "ArrowRight") void engine.advance(1);
       else if (e.key === "ArrowLeft") void engine.advance(-1);
       else if (e.key === "PageDown") engine.jumpChapter(1);
