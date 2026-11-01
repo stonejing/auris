@@ -403,11 +403,14 @@ struct ClipView {
 }
 
 async fn tts_clip(State(s): S, Path((lib, id, seq)): Path<(String, i64, i64)>) -> ApiResult<ClipView> {
-    let (seg, settings) = {
+    let (seg, lang, settings) = {
         let store = s.store.lock().unwrap();
-        (store.segment(&BookKey::new(lib, id), seq)?, store.settings()?)
+        let book = BookKey::new(lib, id);
+        let seg = store.segment(&book, seq)?.ok_or_else(|| ApiError::not_found("sentence not found"))?;
+        // A kanji-heavy line of a Japanese book (清浄な蒲団。) is tagged Chinese; it is read in Japanese.
+        let lang = if seg.lang == Lang::Zh && japanese_chapter(&store.chapter(&book, seg.chapter)?) { Lang::Ja } else { seg.lang };
+        (seg, lang, store.settings()?)
     };
-    let seg = seg.ok_or_else(|| ApiError::not_found("sentence not found"))?;
     if seg.tts.is_empty() {
         return Err(ApiError::unprocessable("nothing to speak"));
     }
@@ -418,7 +421,7 @@ async fn tts_clip(State(s): S, Path((lib, id, seq)): Path<(String, i64, i64)>) -
             return Ok(Json(ClipView { seq, url: url(&clip), voice: narrator, narrated: true, words: Vec::new() }));
         }
     }
-    let voice = s.voice_for(seg.lang, &settings);
+    let voice = s.voice_for(lang, &settings);
     let clip = s.tts.clip(&seg.tts, &voice).await?;
     let words = s.tts.words(&clip).map(|w| auris_core::tts::align_words(&seg.raw, &w)).unwrap_or_default();
     Ok(Json(ClipView { seq, url: url(&clip), voice, narrated: false, words }))
