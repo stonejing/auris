@@ -35,9 +35,8 @@ function status(b: Book): "none" | "listening" | "finished" {
   return b.progress.total > 0 && b.progress.seq + 1 >= b.progress.total ? "finished" : "listening";
 }
 
-function formatGroup(b: Book): "epub" | "convert" | "none" {
-  if (b.formats.includes("EPUB")) return "epub";
-  return b.importable ? "convert" : "none";
+function formatGroup(b: Book): "epub" | "none" {
+  return b.importable ? "epub" : "none";
 }
 
 const RECENT_DAYS = 30;
@@ -293,7 +292,7 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (key: string) => v
                   key={b.key}
                   className={b.importable ? "book" : "book disabled"}
                   onClick={() => b.importable && onOpen(b.key)}
-                  title={b.importable ? b.title : `暂不支持：${b.formats.join(", ")}`}
+                  title={b.importable ? b.title : `没有 EPUB，请先在 Calibre 里转换（现有：${b.formats.join(", ")}）`}
                 >
                   <div className="cover-wrap">
                     <Cover book={b} />
@@ -336,8 +335,7 @@ const SHELVES = [
 
 const FORMATS = [
   { key: "epub", label: "EPUB" },
-  { key: "convert", label: "MOBI / AZW3" },
-  { key: "none", label: "暂不支持" },
+  { key: "none", label: "没有 EPUB" },
 ];
 
 function Sidebar({

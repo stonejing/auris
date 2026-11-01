@@ -70,7 +70,6 @@ pub struct LibraryView {
 #[derive(Serialize)]
 pub struct ConfigView {
     libraries: Vec<LibraryView>,
-    calibre_dir: Option<String>,
     gemini: Secret,
     gemini_model: String,
     lark_url: String,
@@ -88,7 +87,6 @@ pub struct ConfigView {
     data_dir: String,
     cache_dir: String,
     audio: DirStats,
-    converted: DirStats,
     translations: i64,
     /// Saved settings that only take effect after Auris restarts.
     restart_needed: bool,
@@ -98,8 +96,7 @@ pub struct ConfigView {
 /// Whether anything the server was started with differs from `config.json` now.
 fn differs_from_running(running: &Config, saved: &Config) -> bool {
     let lark = |c: &Config| (c.lark.url.clone(), c.lark.voice.clone(), c.lark.style.clone());
-    running.calibre_dir != saved.calibre_dir
-        || lark(running) != lark(saved)
+    lark(running) != lark(saved)
         || running.bind != saved.bind
         || running.port != saved.port
 }
@@ -149,7 +146,6 @@ fn view(s: &AppState) -> Result<ConfigView, ApiError> {
     };
     Ok(ConfigView {
         libraries: library_views(s, &saved.libraries),
-        calibre_dir: saved.calibre_dir.as_ref().map(|p| p.display().to_string()),
         gemini: secret(saved.gemini.as_ref().map(|g| g.key.as_str())),
         gemini_model: saved.gemini.as_ref().map(|g| g.model.clone()).unwrap_or_else(|| "gemini-3.1-flash-lite".into()),
         lark_url: saved.lark.url.clone(),
@@ -165,7 +161,6 @@ fn view(s: &AppState) -> Result<ConfigView, ApiError> {
         data_dir: saved.data_dir.display().to_string(),
         cache_dir: saved.cache_dir.display().to_string(),
         audio: dir_stats(&saved.cache_dir.join("audio"), &["mp3", "wav"]),
-        converted: dir_stats(&saved.cache_dir.join("converted"), &["epub"]),
         translations,
         restart_needed: differs_from_running(&s.cfg, &saved),
         version: env!("CARGO_PKG_VERSION"),
@@ -179,7 +174,6 @@ pub async fn get_config(State(s): S) -> ApiResult<ConfigView> {
 /// A key: a new value replaces the old one, `""` removes the whole section, absent keeps it.
 #[derive(Deserialize)]
 pub struct ConfigPatch {
-    calibre_dir: Option<String>,
     gemini_key: Option<String>,
     gemini_model: Option<String>,
     lark_url: Option<String>,
@@ -197,14 +191,6 @@ fn section<'a>(json: &'a mut Map<String, Value>, name: &str) -> &'a mut Map<Stri
         *entry = Value::Object(Map::new());
     }
     entry.as_object_mut().unwrap()
-}
-
-fn set_path(json: &mut Map<String, Value>, key: &str, value: &str) {
-    if value.trim().is_empty() {
-        json.remove(key);
-    } else {
-        json.insert(key.into(), Value::String(value.trim().into()));
-    }
 }
 
 /// A section that needs a key (gemini, happypath): `""` as the key drops the section.
@@ -232,13 +218,6 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
     let data_dir = s.cfg.data_dir.clone();
     let mut json = config::read_file(&data_dir)?;
 
-    if let Some(dir) = &p.calibre_dir {
-        let exe = if cfg!(windows) { "ebook-convert.exe" } else { "ebook-convert" };
-        if !dir.trim().is_empty() && !Path::new(dir.trim()).join(exe).is_file() {
-            return Err(ApiError::unprocessable(format!("这个文件夹里没有 {exe}")));
-        }
-        set_path(&mut json, "calibre_dir", dir);
-    }
     set_secret_section(&mut json, "gemini", p.gemini_key.as_deref(), &[("model", p.gemini_model.as_ref())]);
     if let Some(url) = &p.happypath_url {
         let has_key = p.happypath_key.as_deref().is_some_and(|k| !k.trim().is_empty());
@@ -429,24 +408,6 @@ fn narration_keys(s: &AppState) -> anyhow::Result<HashSet<String>> {
         }
     }
     Ok(keys)
-}
-
-/// Deletes EPUBs converted from MOBI/AZW3; they are made again when a book is opened.
-pub async fn clear_converted(State(s): S) -> ApiResult<Cleared> {
-    let dir = s.cfg.cache_dir.join("converted");
-    let mut c = Cleared { files: 0, bytes: 0, kept: 0 };
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        if path.extension().and_then(|x| x.to_str()) != Some("epub") {
-            continue;
-        }
-        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-        if std::fs::remove_file(&path).is_ok() {
-            c.files += 1;
-            c.bytes += len;
-        }
-    }
-    Ok(Json(c))
 }
 
 /// Re-reads the Calibre library now instead of within 30 seconds.

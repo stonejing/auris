@@ -14,10 +14,8 @@ pub struct Config {
     pub libraries: Vec<LibraryConfig>,
     /// Auris's own database: `%APPDATA%\auris`.
     pub data_dir: PathBuf,
-    /// Audio and converted books: `%LOCALAPPDATA%\auris`.
+    /// Audio: `%LOCALAPPDATA%\auris`.
     pub cache_dir: PathBuf,
-    /// Folder holding `ebook-convert`, for MOBI/AZW3 books without an EPUB.
-    pub calibre_dir: Option<PathBuf>,
     pub bind: IpAddr,
     pub port: u16,
     pub gemini: Option<GeminiConfig>,
@@ -74,7 +72,6 @@ struct FileConfig {
     libraries: Vec<LibraryConfig>,
     /// The single library of older versions; read, never written.
     library: Option<PathBuf>,
-    calibre_dir: Option<PathBuf>,
     gemini: Option<GeminiConfig>,
     #[serde(default, alias = "cosyvoice")]
     lark: LarkConfig,
@@ -135,7 +132,7 @@ pub const DEFAULT_PORT: u16 = 7341;
 impl Config {
     /// Reads `config.json`, then applies environment overrides: `AURIS_LIBRARY`
     /// (replaces the libraries with that one),
-    /// `AURIS_CALIBRE_DIR`, `AURIS_BIND`, `AURIS_PORT`,
+    /// `AURIS_BIND`, `AURIS_PORT`,
     /// `AURIS_GEMINI_KEY` + `AURIS_GEMINI_MODEL`, `AURIS_LARK_URL`,
     /// `AURIS_HAPPYPATH_URL` + `AURIS_HAPPYPATH_KEY`. `AURIS_DATA_DIR` and
     /// `AURIS_CACHE_DIR` move Auris's own folders, e.g. to try it on a copy.
@@ -153,8 +150,6 @@ impl Config {
             Some(p) => vec![LibraryConfig::main(PathBuf::from(p))],
             None => file.libraries(),
         };
-        let calibre_dir =
-            std::env::var_os("AURIS_CALIBRE_DIR").map(PathBuf::from).or(file.calibre_dir).or_else(find_calibre);
         let bind = std::env::var("AURIS_BIND")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -167,7 +162,7 @@ impl Config {
             lark.url = url;
         }
         let happypath = HappyPathConfig::from_env().or(file.happypath);
-        Ok(Self { libraries, data_dir, cache_dir, calibre_dir, bind, port, gemini, lark, happypath })
+        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath })
     }
 }
 
@@ -176,15 +171,6 @@ fn calibre_library() -> Option<PathBuf> {
     let p = dirs::config_dir()?.join("calibre").join("global.py.json");
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
     json.get("library_path")?.as_str().map(PathBuf::from)
-}
-
-fn find_calibre() -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "ebook-convert.exe" } else { "ebook-convert" };
-    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    candidates.extend(
-        [r"C:\Program Files\Calibre2", r"C:\Program Files (x86)\Calibre2", r"D:\Programs\Calibre2"].map(PathBuf::from),
-    );
-    candidates.into_iter().find(|d| d.join(exe).is_file())
 }
 
 #[cfg(test)]

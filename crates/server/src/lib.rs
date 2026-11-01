@@ -127,12 +127,12 @@ impl AppState {
         let book = self.book(key)?;
         let lib = self.library(&key.lib)?;
         if !import::can_import(&book) {
-            return Err(ApiError::unprocessable(format!("暂不支持该格式（{}）", book.formats.join(", "))));
+            return Err(ApiError::unprocessable(format!("只读 EPUB，请先在 Calibre 里转换（现有：{}）", book.formats.join(", "))));
         }
         let _guard = self.import_lock.lock().await;
         let st = self.clone();
         let started = Instant::now();
-        let did = tokio::task::spawn_blocking(move || import::ensure(&st.store, &lib, &st.cfg, &book))
+        let did = tokio::task::spawn_blocking(move || import::ensure(&st.store, &lib, &book))
             .await?
             .map_err(ApiError::unprocessable)?;
         if did {
@@ -185,7 +185,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/config/test/{what}", post(settings::test_service))
         .route("/tts/preview", post(settings::preview_voice))
         .route("/cache/audio", delete(settings::clear_audio))
-        .route("/cache/converted", delete(settings::clear_converted))
         .route("/libraries", get(settings::list_libraries).post(settings::add_library))
         .route("/libraries/{lib}", patch(settings::edit_library).delete(settings::remove_library))
         .route("/library/rescan", post(settings::rescan))

@@ -227,7 +227,6 @@ export interface LibrariesView {
 /** `config.json` as saved, plus what the settings page shows about it. */
 export interface ConfigView {
   libraries: LibraryInfo[];
-  calibre_dir: string | null;
   gemini: Secret;
   gemini_model: string;
   lark_url: string;
@@ -243,7 +242,6 @@ export interface ConfigView {
   data_dir: string;
   cache_dir: string;
   audio: DirStats;
-  converted: DirStats;
   translations: number;
   restart_needed: boolean;
   version: string;
@@ -251,7 +249,6 @@ export interface ConfigView {
 
 /** Fields to change; a key of `""` removes that service. */
 export interface ConfigPatch {
-  calibre_dir?: string;
   gemini_key?: string;
   gemini_model?: string;
   lark_url?: string;
@@ -379,7 +376,6 @@ export const api = {
       body: JSON.stringify({ voice, lang }),
     }),
   clearAudio: () => request<Cleared>("/cache/audio", { method: "DELETE" }),
-  clearConverted: () => request<Cleared>("/cache/converted", { method: "DELETE" }),
   rescanLibrary: () => request<void>("/library/rescan", { method: "POST" }),
   libraries: () => request<LibrariesView>("/libraries"),
   addLibrary: (path: string, name = "") => send<LibrariesView>("POST", "/libraries", { path, name }),

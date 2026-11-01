@@ -44,7 +44,6 @@ cargo run -p auris-server                # 或者只跑服务，浏览器打开 
 | `AURIS_LIBRARY` | Calibre 当前使用的书库（读 `%APPDATA%\calibre\global.py.json`） |
 | `AURIS_GEMINI_KEY` / `AURIS_GEMINI_MODEL` | 不设置则没有翻译 |
 | `AURIS_LARK_URL` | `http://127.0.0.1:9233` |
-| `AURIS_CALIBRE_DIR` | 自动查找 `ebook-convert`，用于 MOBI/AZW3 |
 | `AURIS_BIND` / `AURIS_PORT` | `127.0.0.1` / `7341`；设为 `0.0.0.0` 可让手机在局域网访问 |
 
 数据位置：`%APPDATA%\auris\auris.db`（导入的文本、进度、设置），`%LOCALAPPDATA%\auris\`（音频缓存、转换后的 EPUB）。Calibre 的 `metadata.db` 只读打开，从不写入。

@@ -134,7 +134,6 @@ export function SettingsPage({
             <Section id="library" title="书库" desc="可以添加多个 Calibre 书库，书库里的书会合在一起显示。Auris 只读取书库，从不修改它。改动立即生效。">
               <LibrarySettings
                 cfg={cfg}
-                save={save}
                 onToast={setToast}
                 onLibraries={(v) => setCfg((c) => (c ? { ...c, libraries: v.libraries } : c))}
               />
@@ -325,16 +324,13 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
 
 function LibrarySettings({
   cfg,
-  save,
   onToast,
   onLibraries,
 }: {
   cfg: ConfigView;
-  save: Save;
   onToast: (m: string) => void;
   onLibraries: (v: LibrariesView) => void;
 }) {
-  const [calibre, setCalibre] = useState(cfg.calibre_dir ?? "");
   const [newPath, setNewPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -392,20 +388,6 @@ function LibrarySettings({
           />
           <button className="btn" disabled={busy || !newPath.trim()} onClick={() => void add()}>
             添加
-          </button>
-        </div>
-      </Row>
-      <Row label="ebook-convert 位置" hint="Calibre 安装目录，用来把 MOBI / AZW3 转成 EPUB">
-        <div className="inline">
-          <input
-            className="text"
-            value={calibre}
-            placeholder="自动查找"
-            onChange={(e) => setCalibre(e.target.value)}
-            spellCheck={false}
-          />
-          <button className="btn" disabled={calibre === (cfg.calibre_dir ?? "")} onClick={() => void save({ calibre_dir: calibre })}>
-            保存
           </button>
         </div>
       </Row>
@@ -657,15 +639,11 @@ function NetworkSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
 function StorageSettings({ cfg, onChanged, onToast }: { cfg: ConfigView; onChanged: () => void; onToast: (m: string) => void }) {
   const [busy, setBusy] = useState(false);
 
-  const clear = async (what: "audio" | "converted") => {
-    const msg =
-      what === "audio"
-        ? "删除缓存的朗读音频？已排队预生成的精品朗读会保留，其余的会在播放时重新生成。"
-        : "删除转换出来的 EPUB？下次打开这些书时会重新转换。";
-    if (!window.confirm(msg)) return;
+  const clearAudio = async () => {
+    if (!window.confirm("删除缓存的朗读音频？已排队预生成的精品朗读会保留，其余的会在播放时重新生成。")) return;
     setBusy(true);
     try {
-      const r = what === "audio" ? await api.clearAudio() : await api.clearConverted();
+      const r = await api.clearAudio();
       onToast(`已删除 ${r.files} 个文件，释放 ${bytes(r.bytes)}${r.kept ? `，保留精品朗读 ${r.kept} 句` : ""}`);
       onChanged();
     } catch (e) {
@@ -685,12 +663,7 @@ function StorageSettings({ cfg, onChanged, onToast }: { cfg: ConfigView; onChang
   return (
     <>
       <Row label="朗读音频" hint={`${cfg.audio.files} 个片段 · ${bytes(cfg.audio.bytes)}`}>
-        <button className="btn-text" disabled={busy || cfg.audio.files === 0} onClick={() => void clear("audio")}>
-          清理
-        </button>
-      </Row>
-      <Row label="转换的 EPUB" hint={`${cfg.converted.files} 本 · ${bytes(cfg.converted.bytes)}`}>
-        <button className="btn-text" disabled={busy || cfg.converted.files === 0} onClick={() => void clear("converted")}>
+        <button className="btn-text" disabled={busy || cfg.audio.files === 0} onClick={() => void clearAudio()}>
           清理
         </button>
       </Row>
