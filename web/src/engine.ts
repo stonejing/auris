@@ -338,7 +338,7 @@ export class Engine {
   }
 
   /**
-   * For clips without word timings (Lark reports none; only older cached clips have them): spread
+   * For clips without word timings (the narrator does not report them): spread
    * the words over the clip by their length. Rough, but it keeps pace.
    */
   private estimateWords(seq: number): WordSpan[] | null {

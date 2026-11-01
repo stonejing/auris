@@ -104,7 +104,7 @@ Auris 自己不带语音引擎，全部通过本机共享的语音服务 [Lark](
 
 | Provider | 用途 |
 |---|---|
-| **Edge**（默认，`edge:`） | 快速语音，边听边生成：Lark 的 `POST /edge`，要联网。返回 MP3 |
+| **Edge**（默认，`edge:`） | 快速语音，边听边生成：Lark 的 `POST /edge`（`"words": true`），要联网。返回 MP3 和每个词的起止时间，用来高亮正在念的词。可选音色来自 Lark 的 `GET /edge/voices`（中、英、日），Lark 连不上时只列内置的几个 |
 | **CosyVoice**（`cosy:`） | 精品朗读：Lark 的 `POST /tts`，在显卡上排队，比实时慢，所以在后台按整本书预先生成，播放时有就用。返回 WAV |
 
 Lark 没启动时，播放和试听会报“连不上 Lark 语音服务……请先启动 Lark”，后台预生成暂停并每 30 秒重试。

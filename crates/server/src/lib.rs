@@ -531,7 +531,7 @@ struct SettingsView {
 async fn get_settings(State(s): S) -> ApiResult<SettingsView> {
     let settings = s.store.lock().unwrap().settings()?;
     let defaults = [Lang::Zh, Lang::En, Lang::Ja].into_iter().map(|l| (l, s.tts.default_voice(l))).collect();
-    Ok(Json(SettingsView { settings, voices: s.tts.voices(), defaults, translate: s.gemini.read().unwrap().is_some() }))
+    Ok(Json(SettingsView { settings, voices: s.tts.voices().await, defaults, translate: s.gemini.read().unwrap().is_some() }))
 }
 
 async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<StatusCode, ApiError> {

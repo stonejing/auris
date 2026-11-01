@@ -6,7 +6,7 @@
 
 Auris 自己不带语音引擎。所有声音都由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`）提供，默认地址 `http://127.0.0.1:9233`：
 
-- 快速语音：Edge 在线音色（Lark 的 `POST /edge`，要联网），边听边生成；
+- 快速语音：Edge 在线音色（Lark 的 `POST /edge`，要联网），边听边生成，带逐词时间戳用来高亮；音色列表来自 Lark 的 `GET /edge/voices`；
 - 精品朗读：CosyVoice（Lark 的 `POST /tts`，在显卡上排队），在后台为整本书预先生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
 
 Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时，播放和试听会提示“连不上 Lark 语音服务”，后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的声音和语气，并测试连接。
