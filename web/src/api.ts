@@ -38,6 +38,8 @@ export interface ChapterInfo {
   title: string;
   first_seq: number;
   count: number;
+  /** Depth in the table of contents: 0 top level, 1 a chapter inside a part, … */
+  level: number;
 }
 
 export interface Outline {

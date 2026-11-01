@@ -32,6 +32,8 @@ pub struct RawBlock {
 #[derive(Debug, Clone)]
 pub struct RawChapter {
     pub title: Option<String>,
+    /// Depth in the table of contents (0: top level).
+    pub level: i64,
     pub blocks: Vec<RawBlock>,
 }
 
@@ -97,7 +99,7 @@ pub fn read(path: &Path) -> Result<Document> {
 
     // Table of contents: EPUB 3 nav document, falling back to the EPUB 2 NCX.
     let nav_item = manifest.values().find(|i| i.props.split_whitespace().any(|p| p == "nav"));
-    let mut toc: Vec<(String, String)> = Vec::new();
+    let mut toc: Vec<TocEntry> = Vec::new();
     if let Some(nav) = nav_item {
         if let Ok(text) = zip.text(&nav.href) {
             toc = parse_nav(&text, &parent(&nav.href));
@@ -114,9 +116,9 @@ pub fn read(path: &Path) -> Result<Document> {
             }
         }
     }
-    let mut toc_map: HashMap<String, String> = HashMap::new();
-    for (target, label) in toc {
-        toc_map.entry(target).or_insert(label);
+    let mut toc_map: HashMap<String, (String, i64)> = HashMap::new();
+    for e in toc {
+        toc_map.entry(e.target).or_insert((e.label, e.depth));
     }
 
     let trust_toc = toc_map.len() >= 3;
@@ -141,9 +143,9 @@ pub fn read(path: &Path) -> Result<Document> {
         }
 
         let mut events = walker.events;
-        if !matches!(events.first(), Some(Event::Chapter(_))) {
-            if let Some(title) = toc_map.get(&item.href) {
-                events.insert(0, Event::Chapter(title.clone()));
+        if !matches!(events.first(), Some(Event::Chapter(..))) {
+            if let Some((title, depth)) = toc_map.get(&item.href) {
+                events.insert(0, Event::Chapter(title.clone(), *depth));
             }
         }
         if !trust_toc {
@@ -154,30 +156,45 @@ pub fn read(path: &Path) -> Result<Document> {
                 if let Event::Block(b) = &ev {
                     let short = b.text.chars().count() <= 30;
                     if !prev_chapter && short && (b.kind == BlockKind::Heading || CHAPTER_LINE.is_match(&b.text)) {
-                        with_heads.push(Event::Chapter(b.text.replace('\n', " ")));
+                        with_heads.push(Event::Chapter(b.text.replace('\n', " "), 0));
                     }
                 }
-                prev_chapter = matches!(ev, Event::Chapter(_));
+                prev_chapter = matches!(ev, Event::Chapter(..));
                 with_heads.push(ev);
             }
             events = with_heads;
         }
         for ev in events {
             match ev {
-                Event::Chapter(title) => chapters.push(RawChapter { title: Some(title), blocks: Vec::new() }),
+                Event::Chapter(title, level) => chapters.push(RawChapter { title: Some(title), level, blocks: Vec::new() }),
                 Event::Block(b) => match chapters.last_mut() {
                     Some(ch) => ch.blocks.push(b),
-                    None => chapters.push(RawChapter { title: None, blocks: vec![b] }),
+                    None => chapters.push(RawChapter { title: None, level: 0, blocks: vec![b] }),
                 },
             }
         }
     }
-    // A chapter holding nothing but its own title is a line of an in-book TOC.
-    chapters.retain(|c| match c.blocks.as_slice() {
-        [] => false,
-        [only] => c.title.as_deref() != Some(only.text.replace('\n', " ").as_str()),
-        _ => true,
-    });
+    // A chapter holding nothing but its own title is a line of an in-book TOC,
+    // unless entries nested under it follow ("ACT I" before its scenes): then
+    // it stays, as its heading, to hold them in the table of contents.
+    let mut kept: Vec<RawChapter> = Vec::with_capacity(chapters.len());
+    for i in 0..chapters.len() {
+        let parent = chapters.get(i + 1).is_some_and(|next| next.level > chapters[i].level);
+        let c = &chapters[i];
+        let empty = match c.blocks.as_slice() {
+            [] => true,
+            [only] => c.title.as_deref() == Some(only.text.replace('\n', " ").as_str()),
+            _ => false,
+        };
+        if !empty {
+            kept.push(c.clone());
+        } else if parent && let Some(title) = &c.title {
+            let heading = RawBlock { kind: BlockKind::Heading, text: title.clone() };
+            kept.push(RawChapter { title: c.title.clone(), level: c.level, blocks: vec![heading] });
+        }
+    }
+    let mut chapters = kept;
+    nest_chapters(&mut chapters);
 
     Ok(Document { title, language, chapters })
 }
@@ -271,7 +288,47 @@ fn toc_key(base_dir: &str, href: &str) -> String {
     }
 }
 
-fn parse_nav(text: &str, base_dir: &str) -> Vec<(String, String)> {
+/// A line of the book's table of contents: where it points, what it says,
+/// and how deeply it is nested (0: top level).
+struct TocEntry {
+    target: String,
+    label: String,
+    depth: i64,
+}
+
+/// Levels relative to the shallowest chapter; and when the table of contents
+/// is flat, chapters following a "第一部分" / "Part One" line go inside it.
+fn nest_chapters(chapters: &mut [RawChapter]) {
+    let min = chapters.iter().map(|c| c.level).min().unwrap_or(0);
+    for c in chapters.iter_mut() {
+        c.level -= min;
+    }
+    if chapters.iter().any(|c| c.level > 0) {
+        return;
+    }
+    let mut in_part = false;
+    for c in chapters.iter_mut() {
+        let title = c.title.as_deref().unwrap_or("");
+        if PART_LINE.is_match(title) {
+            in_part = true;
+        } else if in_part && CHAPTER_IN_PART.is_match(title) {
+            c.level = 1;
+        } else {
+            // An afterword or appendix after the last part's chapters.
+            in_part = false;
+        }
+    }
+}
+
+static PART_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^\s*(第\s*[0-9零〇一二三四五六七八九十百千两]+\s*[部编卷篇]|(part|book|volume)\s+([0-9]+|[ivxlc]+|one|two|three|four|five|six|seven|eight|nine|ten)\b)").unwrap()
+});
+
+static CHAPTER_IN_PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^\s*(第\s*[0-9零〇一二三四五六七八九十百千两]+\s*[章节回讲课]|chapter\s|[0-9]+[\s.、　])").unwrap()
+});
+
+fn parse_nav(text: &str, base_dir: &str) -> Vec<TocEntry> {
     let doc = Html::parse_document(text);
     let nav = doc
         .root_element()
@@ -287,12 +344,17 @@ fn parse_nav(text: &str, base_dir: &str) -> Vec<(String, String)> {
         .filter_map(|a| {
             let href = a.value().attr("href")?;
             let label = collapse(&a.text().collect::<String>());
-            (!label.is_empty()).then(|| (toc_key(base_dir, href), label))
+            let lists = a
+                .ancestors()
+                .take_while(|n| n.id() != nav.id())
+                .filter(|n| matches!(n.value(), Node::Element(e) if matches!(e.name(), "ol" | "ul")))
+                .count() as i64;
+            (!label.is_empty()).then(|| TocEntry { target: toc_key(base_dir, href), label, depth: (lists - 1).max(0) })
         })
         .collect()
 }
 
-fn parse_ncx(text: &str, base_dir: &str) -> Vec<(String, String)> {
+fn parse_ncx(text: &str, base_dir: &str) -> Vec<TocEntry> {
     let Ok(doc) = roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
@@ -310,7 +372,8 @@ fn parse_ncx(text: &str, base_dir: &str) -> Vec<(String, String)> {
                 .text()?;
             let src = np.children().find(|c| c.tag_name().name() == "content")?.attribute("src")?;
             let label = collapse(label);
-            (!label.is_empty()).then(|| (toc_key(base_dir, src), label))
+            let depth = np.ancestors().filter(|n| n.tag_name().name() == "navPoint").count() as i64 - 1;
+            (!label.is_empty()).then(|| TocEntry { target: toc_key(base_dir, src), label, depth })
         })
         .collect()
 }
@@ -324,7 +387,8 @@ fn collapse(s: &str) -> String {
 }
 
 enum Event {
-    Chapter(String),
+    /// A chapter starts: its title and depth in the table of contents.
+    Chapter(String, i64),
     Block(RawBlock),
 }
 
@@ -342,7 +406,7 @@ const BLOCKS: &[&str] = &[
 
 struct Walker<'a> {
     path: &'a str,
-    toc: &'a HashMap<String, String>,
+    toc: &'a HashMap<String, (String, i64)>,
     events: Vec<Event>,
     buf: String,
     heading: bool,
@@ -358,7 +422,7 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(path: &'a str, toc: &'a HashMap<String, String>) -> Self {
+    fn new(path: &'a str, toc: &'a HashMap<String, (String, i64)>) -> Self {
         Self {
             path,
             toc,
@@ -402,10 +466,10 @@ impl<'a> Walker<'a> {
                     return;
                 }
                 if let Some(id) = e.id() {
-                    if let Some(title) = self.toc.get(&format!("{}#{}", self.path, id)) {
+                    if let Some((title, depth)) = self.toc.get(&format!("{}#{}", self.path, id)) {
                         if self.seen_titles.insert(title.clone()) {
                             self.flush();
-                            self.events.push(Event::Chapter(title.clone()));
+                            self.events.push(Event::Chapter(title.clone(), *depth));
                         }
                     }
                 }
@@ -612,6 +676,48 @@ mod tests {
                 (BlockKind::Image, "cover.jpg".into()),
             ]
         );
+    }
+
+    fn chapters(titles: &[(&str, i64)]) -> Vec<RawChapter> {
+        titles.iter().map(|(t, l)| RawChapter { title: Some(t.to_string()), level: *l, blocks: Vec::new() }).collect()
+    }
+
+    fn levels(chs: &[RawChapter]) -> Vec<i64> {
+        chs.iter().map(|c| c.level).collect()
+    }
+
+    #[test]
+    fn chapters_go_inside_parts_of_a_flat_toc() {
+        let mut chs = chapters(&[
+            ("引言", 0),
+            ("第一部分 为什么大企业会失败", 0),
+            ("第1章 大企业为什么会失败", 0),
+            ("第2章 价值网和创新推动力", 0),
+            ("第二部分 管理破坏性技术变革", 0),
+            ("第5章 把开发破坏性技术的职责", 0),
+            ("致谢", 0),
+        ]);
+        nest_chapters(&mut chs);
+        assert_eq!(levels(&chs), [0, 0, 1, 1, 0, 1, 0]);
+        // A nested TOC is taken as it is, counted from its shallowest entry.
+        let mut chs = chapters(&[("Part One", 1), ("Chapter 1", 2), ("Notes", 1)]);
+        nest_chapters(&mut chs);
+        assert_eq!(levels(&chs), [0, 1, 0]);
+    }
+
+    #[test]
+    fn reads_toc_depth() {
+        let ncx = r#"<ncx><navMap>
+            <navPoint><navLabel><text>Part One</text></navLabel><content src="p1.html"/>
+              <navPoint><navLabel><text>Chapter 1</text></navLabel><content src="c1.html"/></navPoint></navPoint>
+            </navMap></ncx>"#;
+        let d: Vec<_> = parse_ncx(ncx, "").into_iter().map(|e| (e.label, e.depth)).collect();
+        assert_eq!(d, [("Part One".to_string(), 0), ("Chapter 1".to_string(), 1)]);
+        let nav = r#"<html><body><nav epub:type="toc"><ol>
+            <li><a href="p1.html">Part One</a><ol><li><a href="c1.html">Chapter 1</a></li></ol></li>
+            </ol></nav></body></html>"#;
+        let d: Vec<_> = parse_nav(nav, "").into_iter().map(|e| (e.label, e.depth)).collect();
+        assert_eq!(d, [("Part One".to_string(), 0), ("Chapter 1".to_string(), 1)]);
     }
 
     #[test]

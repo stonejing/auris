@@ -20,6 +20,9 @@ pub struct ChapterInfo {
     pub title: String,
     pub first_seq: i64,
     pub count: i64,
+    /// Depth in the table of contents: 0 for a top-level entry, 1 for a
+    /// chapter inside a part, and so on.
+    pub level: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,6 +223,12 @@ impl Store {
             tracing::info!("database migrated: existing books now belong to the main library");
         }
         conn.execute_batch(SCHEMA)?;
+        // Added after version 1; older imports read as flat until re-imported.
+        let has_level: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chapters') WHERE name = 'level')", [], |r| r.get(0))?;
+        if !has_level {
+            conn.execute_batch("ALTER TABLE chapters ADD COLUMN level INTEGER NOT NULL DEFAULT 0")?;
+        }
         conn.pragma_update(None, "user_version", VERSION)?;
         Ok(Self { conn })
     }
@@ -256,7 +265,9 @@ impl Store {
         tx.execute("DELETE FROM chapters WHERE lib = ?1 AND book = ?2", params![lib, book])?;
         let mut seq: i64 = 0;
         {
-            let mut ins_ch = tx.prepare("INSERT INTO chapters VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            let mut ins_ch = tx.prepare(
+                "INSERT INTO chapters (lib, book, idx, title, first_seq, count, level) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
             let mut ins_seg = tx.prepare("INSERT INTO segments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
             for (ci, ch) in chapters.iter().enumerate() {
                 let first = seq;
@@ -271,7 +282,7 @@ impl Store {
                         seq += 1;
                     }
                 }
-                ins_ch.execute(params![lib, book, ci as i64, ch.title, first, seq - first])?;
+                ins_ch.execute(params![lib, book, ci as i64, ch.title, first, seq - first, ch.level])?;
             }
         }
         {
@@ -300,9 +311,9 @@ impl Store {
     pub fn outline(&self, book: &BookKey) -> Result<Vec<ChapterInfo>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT idx, title, first_seq, count FROM chapters WHERE lib = ?1 AND book = ?2 ORDER BY idx")?;
+            .prepare_cached("SELECT idx, title, first_seq, count, level FROM chapters WHERE lib = ?1 AND book = ?2 ORDER BY idx")?;
         let rows = stmt.query_map(params![book.lib, book.id], |r| {
-            Ok(ChapterInfo { idx: r.get(0)?, title: r.get(1)?, first_seq: r.get(2)?, count: r.get(3)? })
+            Ok(ChapterInfo { idx: r.get(0)?, title: r.get(1)?, first_seq: r.get(2)?, count: r.get(3)?, level: r.get(4)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -538,6 +549,7 @@ mod tests {
         let other = BookKey::new("en", 7);
         let chapters = vec![clean::Chapter {
             title: "第一章".into(),
+            level: 0,
             paras: vec![clean::Para { kind: BlockKind::Para, sentences: clean::split_block("你好。世界！", Lang::Zh) }],
         }];
         let src = Source { path: "a.epub".into(), size: 1, mtime: 2 };

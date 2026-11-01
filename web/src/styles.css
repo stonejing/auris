@@ -555,10 +555,52 @@ select:focus-visible {
   display: none;
 }
 
+/* One entry of the table of contents, indented by its level (inline style). */
+.toc-row {
+  display: flex;
+  align-items: flex-start;
+}
+
+/* Folds an entry's sub-entries; an empty one keeps titles aligned. */
+.toc-caret {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 34px;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+span.toc-caret {
+  cursor: default;
+}
+
+.toc-caret svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.15s;
+}
+
+.toc-caret.open svg {
+  transform: rotate(90deg);
+}
+
+.toc-item.parent {
+  font-weight: 600;
+}
+
 .toc-item {
   display: block;
+  flex: 1;
+  min-width: 0;
   width: 100%;
-  padding: 8px 18px;
+  padding: 8px 18px 8px 4px;
   text-align: left;
   font-size: 13.5px;
   line-height: 1.4;

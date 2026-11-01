@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::epub::{BlockKind, Document, RawBlock, RawChapter};
 
 /// Bump when the output of this module changes, so imported books get re-processed.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +64,8 @@ pub struct Para {
 pub struct Chapter {
     pub title: String,
     pub paras: Vec<Para>,
+    /// Depth in the table of contents (0: top level).
+    pub level: i64,
 }
 
 pub fn process(doc: &Document, book_lang: Lang) -> Vec<Chapter> {
@@ -103,11 +105,13 @@ pub fn process(doc: &Document, book_lang: Lang) -> Vec<Chapter> {
             .clone()
             .or_else(|| paras.iter().find(|p| p.kind == BlockKind::Heading).map(|p| joined(p)))
             .unwrap_or_else(|| {
-                let Some(text) = paras.iter().find(|p| p.kind != BlockKind::Image) else { return "插图".to_string() };
+                let Some(text) = paras.iter().find(|p| p.kind != BlockKind::Image) else {
+                    return if i == 0 { "封面" } else { "插图" }.to_string();
+                };
                 let first: String = joined(text).chars().take(16).collect();
                 if i == 0 { format!("开头 · {first}") } else { first }
             });
-        split_huge(fix_cjk_spaces(&title), paras, &mut out);
+        split_huge(fix_cjk_spaces(&title), ch.level, paras, &mut out);
     }
     out
 }
@@ -163,7 +167,7 @@ fn unwrap_lines(doc: &Document, width: usize) -> Document {
                     && b.text.chars().count() * 10 >= width * 7
                     && !ends_paragraph(&b.text);
             }
-            RawChapter { title: ch.title.clone(), blocks }
+            RawChapter { title: ch.title.clone(), level: ch.level, blocks }
         })
         .collect();
     Document { title: doc.title.clone(), language: doc.language.clone(), chapters }
@@ -203,10 +207,10 @@ const PART_HARD: usize = 2000;
 
 /// Whole-volume "chapters" (thousands of paragraphs) are split at their inner
 /// headings so a chapter stays a sensible unit to load and navigate.
-fn split_huge(title: String, paras: Vec<Para>, out: &mut Vec<Chapter>) {
+fn split_huge(title: String, level: i64, paras: Vec<Para>, out: &mut Vec<Chapter>) {
     let total: usize = paras.iter().map(|p| p.sentences.len()).sum();
     if total <= PART_HARD {
-        out.push(Chapter { title, paras });
+        out.push(Chapter { title, paras, level });
         return;
     }
     let mut part: Vec<Para> = Vec::new();
@@ -216,7 +220,7 @@ fn split_huge(title: String, paras: Vec<Para>, out: &mut Vec<Chapter>) {
     for p in paras {
         let at_heading = p.kind == BlockKind::Heading && count >= PART_SOFT;
         if at_heading || count >= PART_HARD {
-            out.push(Chapter { title: std::mem::take(&mut part_title), paras: std::mem::take(&mut part) });
+            out.push(Chapter { title: std::mem::take(&mut part_title), paras: std::mem::take(&mut part), level });
             n += 1;
             part_title = if at_heading { format!("{title} · {}", joined(&p)) } else { format!("{title}（{n}）") };
             count = 0;
@@ -225,7 +229,7 @@ fn split_huge(title: String, paras: Vec<Para>, out: &mut Vec<Chapter>) {
         part.push(p);
     }
     if !part.is_empty() {
-        out.push(Chapter { title: part_title, paras: part });
+        out.push(Chapter { title: part_title, paras: part, level });
     }
 }
 
@@ -257,6 +261,10 @@ fn repeated_lines(doc: &Document) -> HashSet<String> {
 pub fn split_block(text: &str, book_lang: Lang) -> Vec<Sentence> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.split('\n').collect();
+    // "1:1 In the beginning…": a paragraph of numbered verses (or one that
+    // starts mid-verse, with a verse run on after a clause). The numbers stay
+    // on screen but are not read out.
+    let verses = VERSE_NUMBER.find(text).is_some_and(|m| text[..m.start()].trim().is_empty()) || VERSE_RUN_ON.is_match(text);
     for (li, line) in lines.iter().enumerate() {
         let line = fix_cjk_spaces(line);
         let pieces = split_sentences(&line);
@@ -264,11 +272,13 @@ pub fn split_block(text: &str, book_lang: Lang) -> Vec<Sentence> {
         for (pi, raw) in pieces.into_iter().enumerate() {
             let lang = detect_lang(&raw).unwrap_or(book_lang);
             let mut tts = to_tts(&raw, lang);
-            // "1:1 In the beginning…": verse numbers stay on screen but are not read out.
-            if li == 0 && pi == 0 {
-                if let Some(text) = VERSE_NUMBER.captures(&tts).and_then(|c| c.get(1)) {
-                    tts = tts[text.start()..].to_string();
-                }
+            if verses {
+                tts = VERSE_NUMBER.replace_all(&tts, "$1$2").trim_start().to_string();
+            }
+            // Verses run on after a clause ("…and years: 1:15 And let them be…"),
+            // also in a paragraph that starts mid-verse.
+            if VERSE_RUN_ON.is_match(&tts) {
+                tts = VERSE_RUN_ON.replace_all(&tts, "$1 $2").to_string();
             }
             out.push(Sentence { raw, tts, lang, line_end: pi + 1 == count && li + 1 < lines.len() });
         }
@@ -449,9 +459,15 @@ static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-=_~*#.·。]{3,}|
 static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*|__|`|^#{1,6}\s+").unwrap());
 static EMPTY_BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)|（\s*）|\[\s*\]|【\s*】|《\s*》").unwrap());
 static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d)\s*[~～–—-]\s*(\d)").unwrap());
-/// A chapter:verse number opening a paragraph; group 1 is where its text begins.
+/// A chapter:verse number before a verse's first word, at the start or after a
+/// space; group 1 is that space, group 2 where the verse's text begins.
 static VERSE_NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*\d{1,3}:\d{1,3}\s+(["“‘'(]?\p{L})"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(^|\s)\d{1,3}:\d{1,3}\s+(["“‘'(]?\p{L})"#).unwrap());
+/// A chapter:verse number after a clause's punctuation, before a capitalized
+/// word: a verse run on into the same paragraph. A time ("at 10:30 the") has
+/// no punctuation before it.
+static VERSE_RUN_ON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"([:;,.!?])\s+\d{1,3}:\d{1,3}\s+(["“‘'(]?\p{Lu})"#).unwrap());
 static EN_NOTE_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"([A-Za-z][.,;:!?"”’)])\d{1,3}\b"#).unwrap());
 static ZH_DASH:LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[—─]{1,2}").unwrap());
 
@@ -571,6 +587,14 @@ mod tests {
         assert_eq!(split_block("1:1 起初，神创造天地。", Lang::Zh)[0].tts, "起初，神创造天地。");
         // A ratio or time with nothing after it is left alone.
         assert_eq!(split_block("3:2", Lang::En)[0].tts, "3:2");
+        // Verses run on in one paragraph lose their numbers too.
+        let s = split_block("1:14 And God said, Let there be lights: 1:15 And let them be for lights: and it was so.", Lang::En);
+        assert_eq!(s[0].tts, "And God said, Let there be lights: And let them be for lights: and it was so.");
+        // A paragraph that starts mid-verse.
+        let s = split_block("Therefore was the name of it called Galeed; 31:49 And Mizpah.", Lang::En);
+        assert_eq!(s[0].tts, "Therefore was the name of it called Galeed; And Mizpah.");
+        // Outside a numbered paragraph, a time is read as it is.
+        assert_eq!(split_block("We met at 10:30 and talked.", Lang::En)[0].tts, "We met at 10:30 and talked.");
     }
 
     #[test]
@@ -582,7 +606,7 @@ mod tests {
 
     fn doc(texts: &[(BlockKind, &str)]) -> Document {
         let blocks = texts.iter().map(|(kind, t)| RawBlock { kind: *kind, text: t.to_string() }).collect();
-        Document { title: None, language: None, chapters: vec![RawChapter { title: None, blocks }] }
+        Document { title: None, language: None, chapters: vec![RawChapter { title: None, level: 0, blocks }] }
     }
 
     #[test]

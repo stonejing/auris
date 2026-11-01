@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, type BookDetail, type ChapterView, type HpStatus, type JaWord, type Note, type SettingsView, type Translation } from "./api";
+import { api, type BookDetail, type ChapterInfo, type ChapterView, type HpStatus, type JaWord, type Note, type SettingsView, type Translation } from "./api";
 import { Engine, type Sleep } from "./engine";
 import { Cover } from "./Library";
 import { ChapterReview, LookupCard, caretAt, highlightWord, markWords, marksEnabled, normalize, singleWord, wordAt } from "./HappyPath";
@@ -22,6 +22,34 @@ interface Popup {
 }
 
 const SPOKEN_HIGHLIGHT = "auris-spoken";
+
+/** Indent per table-of-contents level, in px. */
+const TOC_INDENT = 14;
+
+/** The table of contents as shown: entries under a folded entry are left out. */
+function tocRows(chapters: ChapterInfo[], collapsed: Set<number>) {
+  const rows: { c: ChapterInfo; parent: boolean }[] = [];
+  // The entries the current one sits inside, and whether each is folded.
+  const stack: { level: number; folded: boolean }[] = [];
+  chapters.forEach((c, i) => {
+    while (stack.length && stack[stack.length - 1].level >= c.level) stack.pop();
+    const parent = (chapters[i + 1]?.level ?? 0) > c.level;
+    if (!stack.some((s) => s.folded)) rows.push({ c, parent });
+    stack.push({ level: c.level, folded: collapsed.has(c.idx) });
+  });
+  return rows;
+}
+
+/** The entries a chapter sits inside, outermost first. */
+function tocAncestors(chapters: ChapterInfo[], idx: number): number[] {
+  const path: ChapterInfo[] = [];
+  for (const c of chapters) {
+    while (path.length && path[path.length - 1].level >= c.level) path.pop();
+    if (c.idx === idx) return path.map((p) => p.idx);
+    path.push(c);
+  }
+  return [];
+}
 
 /** Text nodes of an element, leaving out ruby readings so offsets match the sentence's own text. */
 function textWalker(el: Node): TreeWalker {
@@ -129,6 +157,14 @@ export function Player({
   const [follow, setFollow] = useState(true);
   const [tocOpen, setTocOpen] = useState(() => window.innerWidth > 900);
   const [side, setSide] = useState<"toc" | "notes">("toc");
+  /** Table-of-contents entries whose sub-entries are folded away. */
+  const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
+  const toggleToc = (idx: number) =>
+    setCollapsed((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(idx)) next.add(idx);
+      return next;
+    });
   const [panel, setPanel] = useState(false);
   const [notes, setNotes] = useState<Note[]>([]);
   const [popup, setPopup] = useState<Popup | null>(null);
@@ -256,6 +292,12 @@ export function Player({
     el.classList.add("flash");
     window.setTimeout(() => el.classList.remove("flash"), 1600);
   }, [scrollTarget, chapter, engine]);
+
+  // The chapter on screen is never folded away in the table of contents.
+  useEffect(() => {
+    const up = tocAncestors(engine.outline.chapters, shownIdx);
+    setCollapsed((cur) => (up.some((i) => cur.has(i)) ? new Set([...cur].filter((i) => !up.includes(i))) : cur));
+  }, [engine, shownIdx]);
 
   useEffect(() => {
     tocRef.current?.querySelector(".toc-item.on")?.scrollIntoView({ block: "center" });
@@ -456,14 +498,27 @@ export function Player({
         </div>
         <div className="toc-scroll" ref={tocRef}>
           {side === "toc" ? (
-            engine.outline.chapters.map((c) => (
-              <button
-                key={c.idx}
-                className={`toc-item${c.idx === shownIdx ? " on" : ""}${c.idx === chIdx ? " playing" : ""}`}
-                onClick={() => openChapter(c.idx, c.first_seq)}
-              >
-                {c.title}
-              </button>
+            tocRows(engine.outline.chapters, collapsed).map(({ c, parent }) => (
+              <div key={c.idx} className="toc-row" style={{ paddingLeft: c.level * TOC_INDENT }}>
+                {parent ? (
+                  <button
+                    className={collapsed.has(c.idx) ? "toc-caret" : "toc-caret open"}
+                    onClick={() => toggleToc(c.idx)}
+                    aria-label={collapsed.has(c.idx) ? "展开" : "收起"}
+                    aria-expanded={!collapsed.has(c.idx)}
+                  >
+                    <Icon name="chevron" />
+                  </button>
+                ) : (
+                  <span className="toc-caret" aria-hidden />
+                )}
+                <button
+                  className={`toc-item${parent ? " parent" : ""}${c.idx === shownIdx ? " on" : ""}${c.idx === chIdx ? " playing" : ""}`}
+                  onClick={() => openChapter(c.idx, c.first_seq)}
+                >
+                  {c.title}
+                </button>
+              </div>
             ))
           ) : notes.length === 0 ? (
             <p className="muted small side-empty">点击句子或选中文字，选“记笔记”。</p>
