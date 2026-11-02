@@ -1,12 +1,10 @@
-//! Speech through Lark, the speech service the apps on this machine share
-//! (`D:\Code\project\lark`, `http://127.0.0.1:9233` by default), and the
-//! on-disk audio cache. Auris has no speech engine of its own.
-//!
-//! Two tracks:
+//! Speech, and the on-disk audio cache. Two tracks:
 //! - **Fast** voices answer while you listen: `edge`, the neural voices behind
-//!   Edge's Read Aloud, which Lark fetches online (`POST /edge`), with when
-//!   each word is spoken.
-//! - The **narrator** is CosyVoice on Lark's GPU (`POST /tts`): far more
+//!   Edge's Read Aloud, fetched online straight from Auris, with when each
+//!   word is spoken.
+//! - The **narrator** is CosyVoice on the GPU of Lark, the speech service the
+//!   apps on this machine share (`D:\Code\project\lark`,
+//!   `http://127.0.0.1:9233` by default; `POST /tts`): far more
 //!   natural but slower than real time on older GPUs, so whole books are
 //!   generated ahead in the background and played from the cache once there.
 //!
@@ -17,8 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
@@ -111,7 +108,7 @@ impl Default for LarkConfig {
 const START_LARK: &str = r"请先启动 Lark：运行 D:\Code\project\lark\start.ps1，或在任务计划程序里启动 Lark 任务";
 
 /// Edge Read Aloud voices worth offering first, with friendlier names; also
-/// the whole list while Lark cannot be asked for its own.
+/// the whole list while Edge's own cannot be fetched.
 const EDGE_VOICES: &[(&str, Lang, &str)] = &[
     ("zh-CN-XiaoxiaoNeural", Lang::Zh, "晓晓（女，温暖）"),
     ("zh-CN-YunxiNeural", Lang::Zh, "云希（男，活泼）"),
@@ -130,7 +127,7 @@ const EDGE_VOICES: &[(&str, Lang, &str)] = &[
 pub struct Tts {
     dir: PathBuf,
     lark: Lark,
-    /// Lark's Edge voices, once it has answered.
+    /// Edge's voices, once it has answered.
     edge_voices: std::sync::Mutex<Option<Vec<Voice>>>,
     permits: Semaphore,
     inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -149,7 +146,7 @@ impl Tts {
     }
 
     /// The Edge voices for Chinese, English and Japanese: the ones in
-    /// [`EDGE_VOICES`] first, then the rest of what Lark offers.
+    /// [`EDGE_VOICES`] first, then the rest of what Edge offers.
     pub async fn voices(&self) -> Vec<Voice> {
         if let Some(v) = self.edge_voices.lock().unwrap().clone() {
             return v;
@@ -158,26 +155,27 @@ impl Tts {
             .iter()
             .map(|(id, lang, name)| Voice { id: format!("edge:{id}"), lang: *lang, name: format!("Edge · {name}") })
             .collect();
-        match self.lark.edge_voices().await {
+        match edge_voices().await {
             Ok(all) => {
                 for v in all {
-                    let Some(lang) = Lang::from_code(&v.locale) else { continue };
-                    let id = format!("edge:{}", v.name);
+                    let (Some(name), Some(locale)) = (v.short_name, v.locale) else { continue };
+                    let Some(lang) = Lang::from_code(&locale) else { continue };
+                    let id = format!("edge:{name}");
                     if out.iter().any(|o| o.id == id) {
                         continue;
                     }
                     // zh-CN-XiaoxiaoNeural → Xiaoxiao
-                    let short = v.name.rsplit('-').next().unwrap_or(&v.name).trim_end_matches("Neural");
-                    let gender = match v.gender.as_str() {
+                    let short = name.rsplit('-').next().unwrap_or(&name).trim_end_matches("Neural");
+                    let gender = match v.gender.as_deref().unwrap_or_default() {
                         "Female" => "，女",
                         "Male" => "，男",
                         _ => "",
                     };
-                    out.push(Voice { id, lang, name: format!("Edge · {short}（{}{gender}）", v.locale) });
+                    out.push(Voice { id, lang, name: format!("Edge · {short}（{locale}{gender}）") });
                 }
                 *self.edge_voices.lock().unwrap() = Some(out.clone());
             }
-            // Not remembered, so the full list shows up once Lark is back.
+            // Not remembered, so the full list shows up once Edge can be reached.
             Err(e) => tracing::warn!("Edge voices: {e:#}"),
         }
         out
@@ -258,7 +256,7 @@ impl Tts {
             "cosy" => (self.lark.tts(text, name).await?, "wav"),
             "edge" => {
                 let _permit = self.permits.acquire().await?;
-                let (audio, w) = self.lark.edge(text, name).await?;
+                let (audio, w) = edge_say(text, name).await?;
                 words = w;
                 (audio, "mp3")
             }
@@ -338,40 +336,54 @@ impl Lark {
         let req = self.http.post(self.url("/tts")).json(&body).timeout(Duration::from_secs(900));
         Ok(self.send(req).await?.bytes().await?.to_vec())
     }
-
-    /// An Edge voice, as MP3, and when each word is spoken. The player applies
-    /// the speaking rate, so it is always 1.
-    async fn edge(&self, text: &str, voice: &str) -> Result<(Vec<u8>, Vec<WordTime>)> {
-        #[derive(Deserialize)]
-        struct Spoken {
-            audio: String,
-            #[serde(default)]
-            words: Vec<WordTime>,
-        }
-        let body = serde_json::json!({ "text": text, "voice": voice, "speed": 1.0, "words": true });
-        let req = self.http.post(self.url("/edge")).json(&body).timeout(Duration::from_secs(60));
-        let spoken: Spoken = self.send(req).await?.json().await.context("Lark 的 Edge 语音返回了无法识别的内容")?;
-        let audio = base64::engine::general_purpose::STANDARD.decode(spoken.audio).context("Lark 的 Edge 音频")?;
-        if audio.is_empty() {
-            bail!("Lark 的 Edge 语音没有返回音频");
-        }
-        Ok((audio, spoken.words))
-    }
-
-    /// Every Edge voice; Lark fetches the list once and keeps it.
-    async fn edge_voices(&self) -> Result<Vec<EdgeVoice>> {
-        let req = self.http.get(self.url("/edge/voices")).timeout(Duration::from_secs(20));
-        Ok(self.send(req).await?.json().await?)
-    }
 }
 
-/// An entry of Lark's `GET /edge/voices`.
-#[derive(Deserialize)]
-struct EdgeVoice {
-    name: String,
-    locale: String,
-    #[serde(default)]
-    gender: String,
+/// An Edge voice, as MP3, and when each word is spoken. The player applies
+/// the speaking rate, so it is always 1.
+async fn edge_say(text: &str, voice: &str) -> Result<(Vec<u8>, Vec<WordTime>)> {
+    use msedge_tts::tts::{SpeechConfig, client::connect};
+    let config = SpeechConfig {
+        voice_name: voice.to_string(),
+        audio_format: "audio-24khz-48kbitrate-mono-mp3".into(),
+        pitch: 0,
+        rate: 0,
+        volume: 0,
+    };
+    let ssml = escape_xml(text);
+    let spoken = tokio::task::spawn_blocking(move || connect().and_then(|mut c| c.synthesize(&ssml, &config)))
+        .await?
+        .map_err(|e| anyhow!("Edge 语音出错（需要联网）：{e}"))?;
+    if spoken.audio_bytes.is_empty() {
+        bail!("Edge 语音没有返回音频（声音 {voice}）");
+    }
+    let words = spoken
+        .audio_metadata
+        .iter()
+        .filter(|m| m.metadata_type.as_deref() == Some("WordBoundary"))
+        .filter_map(|m| {
+            // Edge counts in ticks of 100 ns.
+            let start_ms = (m.offset / 10_000) as u32;
+            let text = unescape_xml(m.text.as_deref()?);
+            Some(WordTime { start_ms, end_ms: start_ms + (m.duration / 10_000) as u32, text })
+        })
+        .collect();
+    Ok((spoken.audio_bytes, words))
+}
+
+/// Every Edge voice.
+async fn edge_voices() -> Result<Vec<msedge_tts::voice::Voice>> {
+    tokio::task::spawn_blocking(msedge_tts::voice::get_voices_list)
+        .await?
+        .map_err(|e| anyhow!("Edge 声音列表（需要联网）：{e}"))
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Edge reports words as they appear in what it was sent, escapes and all.
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 fn write_atomic(p: &Path, bytes: &[u8]) -> Result<()> {
@@ -385,15 +397,21 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Needs Lark running and the network; run with `cargo test -- --ignored`.
+    /// Needs the network; run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore]
-    async fn lark_speaks_both_tracks() {
-        let lark = Lark::new(LarkConfig::default());
-        let (mp3, words) = lark.edge("你好，这是一个“测试” & <示例>。", "zh-CN-XiaoxiaoNeural").await.unwrap();
+    async fn edge_speaks_with_word_times() {
+        let (mp3, words) = edge_say("你好，这是一个“测试” & <示例>。", "zh-CN-XiaoxiaoNeural").await.unwrap();
         assert!(mp3.len() > 5_000);
-        assert!(!words.is_empty());
-        assert!(lark.edge_voices().await.unwrap().iter().any(|v| v.name == "zh-CN-YunxiNeural"));
+        assert!(words.iter().any(|w| w.text.contains("示例")), "{words:?}");
+        assert!(edge_voices().await.unwrap().iter().any(|v| v.short_name.as_deref() == Some("zh-CN-YunxiNeural")));
+    }
+
+    /// Needs Lark running; run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn lark_narrates() {
+        let lark = Lark::new(LarkConfig::default());
         let wav = lark.tts("你好，这是一个测试。", "default").await.unwrap();
         assert_eq!(&wav[..4], b"RIFF");
         assert!(lark.tts("你好", "no-such-voice").await.is_err());
@@ -403,7 +421,7 @@ mod tests {
     async fn lark_down_says_how_to_start_it() {
         // Nothing listens on port 9 (discard) here.
         let lark = Lark::new(LarkConfig { url: "http://127.0.0.1:9".into(), ..LarkConfig::default() });
-        let err = format!("{:#}", lark.edge("你好", "zh-CN-XiaoxiaoNeural").await.unwrap_err());
+        let err = format!("{:#}", lark.tts("你好", "default").await.unwrap_err());
         assert!(err.contains("start.ps1"), "{err}");
     }
 

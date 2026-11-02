@@ -159,7 +159,7 @@ export function SettingsPage({
             <Section
               id="lark"
               title="语音服务（Lark）"
-              desc="所有声音都由本机的 Lark 语音服务提供：Edge 语音边听边生成，精品朗读用 CosyVoice 在后台为整本书预先生成。重启后生效。"
+              desc="精品朗读由本机的 Lark 语音服务用 CosyVoice 在后台为整本书预先生成；Edge 语音由 Auris 直接联网合成，不需要 Lark。重启后生效。"
             >
               <NarratorSettings cfg={cfg} save={save} />
             </Section>

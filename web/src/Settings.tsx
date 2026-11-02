@@ -62,7 +62,7 @@ export function SettingsPanel({
           恢复默认语速（{settings.settings.rate.toFixed(1)}×）
         </button>
       )}
-      <p className="muted small">每句话按其语言自动选择声音。声音由本机的 Lark 语音服务提供，Edge 语音需要联网。</p>
+      <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，精品朗读由本机的 Lark 语音服务提供。</p>
       <label className="check">
         <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
         <span>优先播放精品朗读（Lark 用 CosyVoice 预生成的音频）</span>

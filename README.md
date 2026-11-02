@@ -2,14 +2,12 @@
 
 个人听书系统：读取 Calibre 书库，把 EPUB 清洗成适合朗读的句子，用 TTS 逐句朗读，并高亮当前句。设计见 [docs/design.md](docs/design.md)。
 
-## 朗读依赖 Lark
+## 语音
 
-Auris 自己不带语音引擎。所有声音都由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`）提供，默认地址 `http://127.0.0.1:9233`：
+- 快速语音：Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），边听边生成，带逐词时间戳用来高亮；
+- 精品朗读：CosyVoice，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
 
-- 快速语音：Edge 在线音色（Lark 的 `POST /edge`，要联网），边听边生成，带逐词时间戳用来高亮；音色列表来自 Lark 的 `GET /edge/voices`；
-- 精品朗读：CosyVoice（Lark 的 `POST /tts`，在显卡上排队），在后台为整本书预先生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
-
-Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时，播放和试听会提示“连不上 Lark 语音服务”，后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的声音和语气，并测试连接。
+Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的声音和语气，并测试连接。
 
 ## 运行
 
@@ -59,7 +57,7 @@ Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows
 
 ## 结构
 
-- `crates/core`：Calibre 读取、EPUB 解析、文本清洗、调用 Lark 的 TTS 客户端和音频缓存、SQLite 存储
+- `crates/core`：Calibre 读取、EPUB 解析、文本清洗、Edge TTS 客户端、调用 Lark 的精品朗读客户端和音频缓存、SQLite 存储
 - `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面
 - `src-tauri`：桌面外壳
 - `web`：React 播放器

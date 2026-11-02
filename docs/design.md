@@ -100,14 +100,14 @@ Cargo workspace：`crates/core`（calibre/epub/clean/tts/store）、`crates/serv
 
 声音 id 格式为 `<provider>:<name>`。每句话按检测到的语言选用对应语言的声音；语速由播放器调节（`playbackRate`），所以改语速不需要重新合成。
 
-Auris 自己不带语音引擎，全部通过本机共享的语音服务 [Lark](../../lark)（`D:\Code\project\lark`，默认 `http://127.0.0.1:9233`，可在设置页或 `AURIS_LARK_URL` 改）合成，再存进本地音频缓存：
+Edge 语音由 Auris 直接合成；精品朗读交给本机共享的语音服务 [Lark](../../lark)（`D:\Code\project\lark`，默认 `http://127.0.0.1:9233`，可在设置页或 `AURIS_LARK_URL` 改）。结果都存进本地音频缓存：
 
 | Provider | 用途 |
 |---|---|
-| **Edge**（默认，`edge:`） | 快速语音，边听边生成：Lark 的 `POST /edge`（`"words": true`），要联网。返回 MP3 和每个词的起止时间，用来高亮正在念的词。可选音色来自 Lark 的 `GET /edge/voices`（中、英、日），Lark 连不上时只列内置的几个 |
+| **Edge**（默认，`edge:`） | 快速语音，边听边生成：Auris 用 `msedge-tts` 直连 Edge 的朗读服务，要联网，不经过 Lark。返回 MP3 和每个词的起止时间（WordBoundary），用来高亮正在念的词。可选音色来自 Edge 的声音列表（中、英、日），连不上时只列内置的几个 |
 | **CosyVoice**（`cosy:`） | 精品朗读：Lark 的 `POST /tts`，在显卡上排队，比实时慢，所以在后台按整本书预先生成，播放时有就用。返回 WAV |
 
-Lark 没启动时，播放和试听会报“连不上 Lark 语音服务……请先启动 Lark”，后台预生成暂停并每 30 秒重试。
+Lark 没启动时，Edge 语音不受影响；精品朗读的试听会报“连不上 Lark 语音服务……请先启动 Lark”，后台预生成暂停并每 30 秒重试。
 
 ## 6. 联动设计：API 是底座，MCP 是 API 的一个面
 
