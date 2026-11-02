@@ -16,7 +16,7 @@ use crate::config::MAIN_LIBRARY;
 
 #[derive(Clone, Deserialize)]
 pub struct HappyPathConfig {
-    /// Base URL including `/api/v1`, e.g. `https://retroword.stonejing.com/api/v1`.
+    /// Base URL including `/api/v1`, e.g. `https://retroword.forgotway.com/api/v1`.
     pub url: String,
     /// `hp_…`, created in Happy Path under 设置 → 连接插件与桌面宠物.
     pub key: String,

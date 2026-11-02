@@ -127,7 +127,7 @@ Content-Type: application/json
 用插件密钥：
 
 ```bash
-curl -X POST https://retroword.stonejing.com/api/v1/lexicon/known \
+curl -X POST https://retroword.forgotway.com/api/v1/lexicon/known \
   -H "Authorization: Bearer hp_…" -H "Content-Type: application/json" \
   -d '{"language":"en","term":"cities","known":true}'
 ```
