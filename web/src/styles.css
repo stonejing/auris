@@ -632,6 +632,13 @@ span.toc-caret {
   line-height: 1.95;
 }
 
+/* Where one chapter runs on into the next. */
+.page .chapter + .chapter {
+  margin-top: 3em;
+  padding-top: 2.5em;
+  border-top: 1px solid var(--line);
+}
+
 .page p {
   margin: 0 0 0.9em;
   text-indent: 2em;

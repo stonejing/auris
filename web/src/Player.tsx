@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, type BookDetail, type ChapterInfo, type ChapterView, type HpStatus, type JaWord, type Note, type SettingsView, type Translation } from "./api";
 import { Engine, type Sleep } from "./engine";
 import { Cover } from "./Library";
@@ -115,6 +115,19 @@ function textRange(el: Element, from: number, to: number): Range | null {
 
 /** Where the sentence being read stays while following, as a share of the reader's height. */
 const FOLLOW_ANCHOR = 0.33;
+/** Chapters kept on the page at once; reading on past them drops the farthest. */
+const MAX_PAGES = 5;
+/** The next chapter is fetched this many screens before the page runs out. */
+const LOAD_AHEAD_SCREENS = 1.5;
+
+function hasEnglish(c: ChapterView) {
+  return c.paras.some((p) => p.sentences.some((x) => x.lang === "en"));
+}
+
+/** `pages` with a chapter added at one end, the other end trimmed to `MAX_PAGES`. */
+function addPage(pages: ChapterView[], c: ChapterView, end: "start" | "end") {
+  return end === "end" ? [...pages, c].slice(-MAX_PAGES) : [c, ...pages].slice(0, MAX_PAGES);
+}
 
 interface Editing {
   seq: number;
@@ -154,9 +167,16 @@ export function Player({
   const chIdx = engine.chapterIndexOf(state.seq);
   /** Chapter being read when browsing away from playback; null follows playback. */
   const [viewIdx, setViewIdx] = useState<number | null>(null);
-  const shownIdx = viewIdx ?? chIdx;
+  /** The chapter that must be on the page. */
+  const anchorIdx = viewIdx ?? chIdx;
   const chInfo = engine.chapterInfo(chIdx);
-  const [chapter, setChapter] = useState<ChapterView | null>(null);
+  /** Consecutive chapters on the page, so reading runs on across a chapter's end. */
+  const [pages, setPages] = useState<ChapterView[]>([]);
+  /** The chapter at the reading line, as the page scrolls. */
+  const [visibleIdx, setVisibleIdx] = useState<number | null>(null);
+  const onPage = (idx: number) => pages.some((c) => c.idx === idx);
+  /** The chapter on screen: the title, the table of contents and Happy Path follow it. */
+  const shownIdx = visibleIdx !== null && onPage(visibleIdx) ? visibleIdx : anchorIdx;
   const [follow, setFollow] = useState(true);
   const [tocOpen, setTocOpen] = useState(() => window.innerWidth > 900);
   const [side, setSide] = useState<"toc" | "notes">("toc");
@@ -176,7 +196,9 @@ export function Player({
   const [translating, setTranslating] = useState<Translating | null>(null);
   const [hpEnabled, setHpEnabled] = useState(false);
   const [lookingUp, setLookingUp] = useState<Popup | null>(null);
-  const [marks, setMarks] = useState<Map<string, HpStatus>>(new Map());
+  /** Happy Path's underlines, per chapter on the page. */
+  const [chMarks, setChMarks] = useState<Map<number, Map<string, HpStatus>>>(() => new Map());
+  const marksAsked = useRef<{ version: number; chapters: Set<number> }>({ version: 0, chapters: new Set() });
   /** Bumped to fetch the chapter's marks again (after taking back "I know this"). */
   const [marksVersion, setMarksVersion] = useState(0);
   /** A word just marked known, offered for undo while the toast shows. */
@@ -184,6 +206,11 @@ export function Player({
   const [scrollTarget, setScrollTarget] = useState<number | null>(null);
   const readerRef = useRef<HTMLDivElement>(null);
   const tocRef = useRef<HTMLDivElement>(null);
+  /** What was at the top of the screen before chapters were added or dropped above it, to keep it there. */
+  const keep = useRef<{ el: Element; top: number } | null>(null);
+  /** A chapter to show from its start once it is on the page. */
+  const jumpTo = useRef<number | null>(null);
+  const extending = useRef(false);
 
   // The word being spoken, marked as the voice reaches it.
   useEffect(() => {
@@ -218,41 +245,137 @@ export function Player({
     return m;
   }, [notes]);
 
+  // The anchor chapter joins the page: next to it when playback runs on into
+  // the chapter after (or before) what is there, else in place of it all.
   useEffect(() => {
+    if (onPage(anchorIdx)) return;
     let live = true;
-    engine.loadChapter(shownIdx).then((c) => live && setChapter(c));
-    setPopup(null);
+    engine.loadChapter(anchorIdx).then((c) => {
+      if (!live) return;
+      setPages((cur) => {
+        if (cur.at(-1)?.idx === c.idx - 1) return addPage(cur, c, "end");
+        if (cur[0]?.idx === c.idx + 1) return keepPlace(addPage(cur, c, "start"));
+        setPopup(null);
+        // From its top, not wherever the old page was scrolled to; following then moves on to the sentence.
+        jumpTo.current = c.idx;
+        return [c];
+      });
+    });
     return () => {
       live = false;
     };
-  }, [engine, shownIdx]);
+  }, [engine, anchorIdx, pages]);
+
+  /** Notes what is at the top of the screen, so it stays put when `next` changes the page above it. */
+  function keepPlace<T>(next: T): T {
+    const reader = readerRef.current;
+    if (reader) {
+      // The first chapter still on screen: it moves exactly as much as what is shown of it.
+      const top = reader.getBoundingClientRect().top;
+      const el = [...reader.querySelectorAll("section[data-ch]")].find((s) => s.getBoundingClientRect().bottom > top);
+      if (el) keep.current = { el, top: el.getBoundingClientRect().top };
+    }
+    return next;
+  }
+
+  /** Fetches the chapter after (or before) the page's, when scrolling nears that end. */
+  const extend = (dir: 1 | -1) => {
+    const idx = dir === 1 ? (pages.at(-1)?.idx ?? -1) + 1 : (pages[0]?.idx ?? 0) - 1;
+    if (extending.current || pages.length === 0 || idx < 0 || idx >= engine.outline.chapters.length) return;
+    extending.current = true;
+    engine
+      .loadChapter(idx)
+      .then((c) =>
+        setPages((cur) => {
+          if (dir === 1 ? cur.at(-1)?.idx !== idx - 1 : cur[0]?.idx !== idx + 1) return cur;
+          // Adding at the end drops the first chapter once there are too many, above the screen too.
+          return keepPlace(addPage(cur, c, dir === 1 ? "end" : "start"));
+        }),
+      )
+      .catch(() => undefined)
+      .finally(() => (extending.current = false));
+  };
+
+  /** Loads more as the page nears either end, and notes which chapter is being read. */
+  const onScroll = () => {
+    const reader = readerRef.current;
+    if (!reader) return;
+    const screen = reader.clientHeight;
+    if (reader.scrollHeight - reader.scrollTop - screen < screen * LOAD_AHEAD_SCREENS) extend(1);
+    else if (reader.scrollTop < screen) extend(-1);
+    const line = reader.getBoundingClientRect().top + screen * FOLLOW_ANCHOR;
+    let idx: number | null = null;
+    for (const s of reader.querySelectorAll<HTMLElement>("section[data-ch]")) {
+      if (s.getBoundingClientRect().top > line) break;
+      idx = Number(s.dataset.ch);
+    }
+    setVisibleIdx(idx ?? pages[0]?.idx ?? null);
+  };
+
+  // After chapters come or go: put back what was at the top of the screen, show
+  // a chapter asked for from its start, and fill the screen if it is not full.
+  useLayoutEffect(() => {
+    const reader = readerRef.current;
+    if (!reader) return;
+    const kept = keep.current;
+    keep.current = null;
+    if (kept?.el.isConnected) {
+      const moved = kept.el.getBoundingClientRect().top - kept.top;
+      if (moved) reader.scrollTo({ top: reader.scrollTop + moved, behavior: "instant" });
+    }
+    if (jumpTo.current !== null) {
+      const s = reader.querySelector<HTMLElement>(`section[data-ch="${jumpTo.current}"]`);
+      if (s) {
+        reader.scrollTo({ top: s.offsetTop, behavior: "instant" });
+        jumpTo.current = null;
+      }
+    }
+    onScroll();
+  }, [pages]);
+
+  // Scrolling into another chapter browses it, as picking it in the table of contents does.
+  useEffect(() => {
+    if (!follow && visibleIdx !== null) setViewIdx(visibleIdx === chIdx ? null : visibleIdx);
+  }, [follow, visibleIdx, chIdx]);
 
   const furigana = furiganaEnabled();
-  const hasEnglish = !!chapter?.paras.some((p) => p.sentences.some((x) => x.lang === "en"));
 
   // Light underlines for words not learned yet; Happy Path records nothing for this.
   useEffect(() => {
-    setMarks(new Map());
-    if (!hpEnabled || !hasEnglish || !marksEnabled() || chapter?.idx !== shownIdx) return;
-    let live = true;
-    api.hpMarks(book.key, shownIdx).then(
-      (r) => live && setMarks(new Map(Object.entries(r.marks))),
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, [hpEnabled, hasEnglish, chapter, shownIdx, book.key, marksVersion]);
+    marksAsked.current = { version: marksVersion, chapters: new Set() };
+    setChMarks(new Map());
+  }, [book.key, marksVersion]);
+  useEffect(() => {
+    if (!hpEnabled || !marksEnabled()) return;
+    const asked = marksAsked.current;
+    for (const c of pages) {
+      if (asked.chapters.has(c.idx) || !hasEnglish(c)) continue;
+      asked.chapters.add(c.idx);
+      api.hpMarks(book.key, c.idx).then(
+        (r) => asked === marksAsked.current && setChMarks((m) => new Map(m).set(c.idx, new Map(Object.entries(r.marks)))),
+        () => asked.chapters.delete(c.idx),
+      );
+    }
+  }, [hpEnabled, pages, book.key, chMarks]);
+  const marks = useMemo(() => {
+    const all = new Map<string, HpStatus>();
+    for (const m of chMarks.values()) for (const [k, v] of m) all.set(k, v);
+    return all;
+  }, [chMarks]);
 
   /** Tells Happy Path the user knows a word (or takes it back); the underline follows at once. */
   const markKnown = async (seq: number, term: string, known: boolean): Promise<boolean> => {
     try {
       const r = await api.hpKnown({ book: book.key, seq, term, known });
       if (known) {
-        setMarks((m) => {
-          const next = new Map(m);
-          next.delete(normalize(term));
-          next.delete(normalize(r.lemma));
+        setChMarks((cur) => {
+          const next = new Map<number, Map<string, HpStatus>>();
+          for (const [idx, m] of cur) {
+            const left = new Map(m);
+            left.delete(normalize(term));
+            left.delete(normalize(r.lemma));
+            next.set(idx, left);
+          }
           return next;
         });
         setUndoKnown({ seq, term });
@@ -280,21 +403,23 @@ export function Player({
   useEffect(() => {
     const reader = readerRef.current;
     const el = reader?.querySelector(`[data-seq="${state.seq}"]`);
-    if (!follow || viewIdx !== null || chapter?.idx !== chIdx || !reader || !el) return;
+    if (!follow || viewIdx !== null || !reader || !el) return;
     const top = reader.scrollTop + el.getBoundingClientRect().top - reader.getBoundingClientRect().top;
     reader.scrollTo({ top: Math.max(0, top - reader.clientHeight * FOLLOW_ANCHOR), behavior: "smooth" });
-  }, [state.seq, chapter, chIdx, follow, viewIdx]);
+  }, [state.seq, pages, follow, viewIdx]);
 
   // Jump to a note's sentence once its chapter is on screen.
   useEffect(() => {
-    if (scrollTarget === null || chapter?.idx !== engine.chapterIndexOf(scrollTarget)) return;
+    if (scrollTarget === null) return;
     const el = readerRef.current?.querySelector(`[data-seq="${scrollTarget}"]`);
+    // Wait for its chapter to come onto the page.
+    if (!el && !onPage(engine.chapterIndexOf(scrollTarget))) return;
     setScrollTarget(null);
     if (!el) return;
     el.scrollIntoView({ block: "center" });
     el.classList.add("flash");
     window.setTimeout(() => el.classList.remove("flash"), 1600);
-  }, [scrollTarget, chapter, engine]);
+  }, [scrollTarget, pages, engine]);
 
   // The chapter on screen is never folded away in the table of contents.
   useEffect(() => {
@@ -343,8 +468,12 @@ export function Player({
   const openChapter = (idx: number, firstSeq: number) => {
     if (state.playing) {
       setViewIdx(idx === chIdx ? null : idx);
+      setVisibleIdx(idx);
       setFollow(false);
-      readerRef.current?.scrollTo({ top: 0 });
+      // Shown from its start: now if it is on the page, else once it is.
+      const s = readerRef.current?.querySelector<HTMLElement>(`section[data-ch="${idx}"]`);
+      if (s) readerRef.current?.scrollTo({ top: s.offsetTop, behavior: "instant" });
+      else jumpTo.current = idx;
     } else {
       setViewIdx(null);
       setFollow(true);
@@ -381,7 +510,10 @@ export function Player({
       const el = target.closest<HTMLElement>("[data-seq]");
       if (!el) return setPopup(null);
       const seq = Number(el.dataset.seq);
-      const words = chapter?.paras.flatMap((p) => p.sentences).find((x) => x.seq === seq)?.words;
+      const words = pages
+        .flatMap((c) => c.paras)
+        .flatMap((p) => p.sentences)
+        .find((x) => x.seq === seq)?.words;
       const hit = el.dataset.lang === "en" ? wordAt(clientX, clientY) : words ? jaWordAt(el, words, clientX, clientY) : null;
       setPopup((cur) =>
         cur?.kind === "sentence" && cur.seq === seq
@@ -553,6 +685,7 @@ export function Player({
       <main
         className="reader"
         ref={readerRef}
+        onScroll={onScroll}
         onWheel={() => {
           setFollow(false);
           setPopup(null);
@@ -569,54 +702,58 @@ export function Player({
         }}
       >
         <article className="page" onPointerUp={onPointerUp}>
-          {chapter?.idx === shownIdx ? (
-            chapter.paras.map((p, i) => {
-              if (p.kind === "image") {
-                const s = p.sentences[0];
-                return (
-                  <figure key={i} className="pic">
-                    <img src={api.imageUrl(book.key, s.text)} alt="" loading="lazy" />
-                  </figure>
-                );
-              }
-              const content = p.sentences.map((s) => {
-                const cls = ["s"];
-                if (s.seq === state.seq) cls.push("on");
-                if (!s.speak) cls.push("mute");
-                if (notesBySeq.has(s.seq)) cls.push("noted");
-                if (popup?.kind === "sentence" && popup.seq === s.seq) cls.push("picked");
-                return (
-                  <span key={s.seq}>
-                    <span data-seq={s.seq} data-lang={s.lang} lang={s.lang} className={cls.join(" ")}>
-                      {s.lang === "en"
-                        ? markWords(s.text, marks)
-                        : furigana && s.ruby
-                          ? s.ruby.map((part, k) =>
-                              part.hidden ? (
-                                <span key={k} hidden>
-                                  {part.text}
-                                </span>
-                              ) : part.rt ? (
-                                <ruby key={k}>
-                                  {part.text}
-                                  <rt>{part.rt}</rt>
-                                </ruby>
-                              ) : (
-                                part.text
-                              ),
-                            )
-                          : s.text}
-                    </span>
-                    {s.br ? <br /> : s.lang === "en" ? " " : null}
-                  </span>
-                );
-              });
-              return p.kind === "heading" ? <h2 key={i}>{content}</h2> : <p key={i}>{content}</p>;
-            })
+          {pages.length > 0 ? (
+            pages.map((c) => (
+              <section key={c.idx} data-ch={c.idx} className="chapter">
+                {c.paras.map((p, i) => {
+                  if (p.kind === "image") {
+                    const s = p.sentences[0];
+                    return (
+                      <figure key={i} className="pic">
+                        <img src={api.imageUrl(book.key, s.text)} alt="" loading="lazy" />
+                      </figure>
+                    );
+                  }
+                  const content = p.sentences.map((s) => {
+                    const cls = ["s"];
+                    if (s.seq === state.seq) cls.push("on");
+                    if (!s.speak) cls.push("mute");
+                    if (notesBySeq.has(s.seq)) cls.push("noted");
+                    if (popup?.kind === "sentence" && popup.seq === s.seq) cls.push("picked");
+                    return (
+                      <span key={s.seq}>
+                        <span data-seq={s.seq} data-lang={s.lang} lang={s.lang} className={cls.join(" ")}>
+                          {s.lang === "en"
+                            ? markWords(s.text, marks)
+                            : furigana && s.ruby
+                              ? s.ruby.map((part, k) =>
+                                  part.hidden ? (
+                                    <span key={k} hidden>
+                                      {part.text}
+                                    </span>
+                                  ) : part.rt ? (
+                                    <ruby key={k}>
+                                      {part.text}
+                                      <rt>{part.rt}</rt>
+                                    </ruby>
+                                  ) : (
+                                    part.text
+                                  ),
+                                )
+                              : s.text}
+                        </span>
+                        {s.br ? <br /> : s.lang === "en" ? " " : null}
+                      </span>
+                    );
+                  });
+                  return p.kind === "heading" ? <h2 key={i}>{content}</h2> : <p key={i}>{content}</p>;
+                })}
+                {hpEnabled && hasEnglish(c) && <ChapterReview bookKey={book.key} chapter={c.idx} />}
+              </section>
+            ))
           ) : (
             <div className="center-note">加载中…</div>
           )}
-          {hpEnabled && chapter?.idx === shownIdx && hasEnglish && <ChapterReview bookKey={book.key} chapter={shownIdx} />}
         </article>
       </main>
 
