@@ -61,9 +61,12 @@ function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  useEffect(() => {
+  // Also on opening the settings page or the voice panel: voices come and go
+  // with Lark (started later, a voice or model added) while the page stays open.
+  const refreshSettings = useCallback(() => {
     api.settings().then(setSettings, () => undefined);
   }, []);
+  useEffect(refreshSettings, [refreshSettings, onSettings]);
 
   // Opening a different book replaces the session (and stops the old book).
   useEffect(() => {
@@ -178,6 +181,7 @@ function App() {
         book={session.book}
         settings={settings}
         onSettingsChange={changeSettings}
+        onSettingsOpen={refreshSettings}
         onBookRateChange={changeBookRate}
         onBack={goLibrary}
       />

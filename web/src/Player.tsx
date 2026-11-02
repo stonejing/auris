@@ -135,6 +135,7 @@ export function Player({
   book,
   settings,
   onSettingsChange,
+  onSettingsOpen,
   onBookRateChange,
   onBack,
 }: {
@@ -142,6 +143,8 @@ export function Player({
   book: BookDetail;
   settings: SettingsView;
   onSettingsChange: (patch: Partial<SettingsView["settings"]>) => void;
+  /** The voice panel opened: fetch the voices again. */
+  onSettingsOpen: () => void;
   /** This book's own rate; null follows the default. */
   onBookRateChange: (rate: number | null) => void;
   onBack: () => void;
@@ -477,7 +480,15 @@ export function Player({
           <div className="book-title">{book.title}</div>
           <div className="muted small">{engine.chapterInfo(shownIdx)?.title}</div>
         </div>
-        <button className="icon-btn" onClick={() => setPanel(!panel)} title="声音与语速" aria-label="设置">
+        <button
+          className="icon-btn"
+          onClick={() => {
+            if (!panel) onSettingsOpen();
+            setPanel(!panel);
+          }}
+          title="声音与语速"
+          aria-label="设置"
+        >
           <Icon name="tune" />
         </button>
       </header>

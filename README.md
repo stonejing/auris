@@ -4,7 +4,7 @@
 
 ## 语音
 
-- 快速语音：Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），边听边生成，带逐词时间戳用来高亮；
+- 快速语音：边听边生成。默认是 Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），带逐词时间戳用来高亮；也可以选「Lark · 模型 · 声音」，由 Lark 在显卡上现场合成（只高亮整句，MOSS-Nano 最快，CosyVoice 一般跟不上实时）；
 - 精品朗读：克隆音色，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。模型可以在设置页选 Lark 里的任意一个（CosyVoice、Qwen3-TTS、MOSS-Nano，`GET /engines`），不选就跟随 Lark 的默认模型；换模型后会重新生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
 
 Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的模型、声音和语气，并测试连接。

@@ -20,7 +20,14 @@ export interface SpokenWord {
   to: number;
 }
 
+/** Sentences fetched ahead of the one playing, all at once: Edge is quick. */
 const PREFETCH = 4;
+/**
+ * Lark voices take seconds a sentence on the GPU, so they are made further
+ * ahead, one after another: Lark does them in turn anyway, and a dozen open
+ * requests would take up every connection the browser allows the server.
+ */
+const LARK_PREFETCH = 12;
 /** How often the spoken word is checked against the audio position. */
 const WORD_TICK_MS = 50;
 /** Pausing turns the voice down over this long instead of cutting it off. */
@@ -50,6 +57,8 @@ export class Engine {
   /** Bumped on every jump so stale async work can tell it lost the race. */
   private token = 0;
   private lastSaved = -1;
+  /** The voice of the clip playing now, which sets how far ahead to fetch. */
+  private voice = "";
   private fadeTimer: number | undefined;
 
   constructor(
@@ -150,14 +159,25 @@ export class Engine {
   }
 
   private async prefetch(seq: number) {
+    const token = this.token;
+    const lark = this.voice.startsWith("lark:");
     let cur = seq;
-    for (let i = 0; i < PREFETCH; i++) {
+    for (let i = 0; i < (lark ? LARK_PREFETCH : PREFETCH); i++) {
       const next = await this.findSpeakable(cur + 1, 1);
-      if (next === null) return;
+      // A jump or the next sentence starts a fresh run from there.
+      if (next === null || token !== this.token) return;
       // Warm the HTTP cache too, so the audio element starts instantly.
-      this.clip(next)
-        .then((c) => fetch(c.url))
-        .catch(() => undefined);
+      const clip = this.clip(next);
+      const warmed = clip.then((c) => fetch(c.url));
+      if (lark) {
+        try {
+          await warmed;
+        } catch {
+          return;
+        }
+      } else {
+        warmed.catch(() => undefined);
+      }
       cur = next;
     }
   }
@@ -192,6 +212,7 @@ export class Engine {
       await this.audio.play();
       if (token !== this.token) return;
       this.set({ loading: false });
+      this.voice = clip.voice;
       this.timing = { seq: target, words: clip.words.length ? clip.words : null };
       this.followWords();
       this.saveProgress(target);

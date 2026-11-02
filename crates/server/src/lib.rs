@@ -162,7 +162,7 @@ impl AppState {
             Lang::Ja => &settings.voice_ja,
         };
         // Older versions also had Windows (`win:`) and Azure (`azure:`) voices; those are gone.
-        chosen.clone().filter(|v| v.starts_with("edge:")).unwrap_or_else(|| self.tts.default_voice(lang))
+        chosen.clone().filter(|v| v.starts_with("edge:") || v.starts_with("lark:")).unwrap_or_else(|| self.tts.default_voice(lang))
     }
 }
 

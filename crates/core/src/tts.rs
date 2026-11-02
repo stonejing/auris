@@ -1,7 +1,9 @@
 //! Speech, and the on-disk audio cache. Two tracks:
 //! - **Fast** voices answer while you listen: `edge`, the neural voices behind
 //!   Edge's Read Aloud, fetched online straight from Auris, with when each
-//!   word is spoken.
+//!   word is spoken; or `lark`, any of Lark's engines with any of its voices,
+//!   which are only fast enough on a quick engine (MOSS-Nano) and give no
+//!   word times.
 //! - The **narrator** is a cloned voice on the GPU of Lark, the speech service
 //!   the apps on this machine share (`D:\Code\project\lark`,
 //!   `http://127.0.0.1:9233` by default; `POST /tts`), by whichever of its
@@ -9,7 +11,8 @@
 //!   natural but slower than real time on older GPUs, so whole books are
 //!   generated ahead in the background and played from the cache once there.
 //!
-//! Voice ids are `<provider>:<name>`, e.g. `edge:zh-CN-XiaoxiaoNeural` or `cosy:default`.
+//! Voice ids are `<provider>:<name>`, e.g. `edge:zh-CN-XiaoxiaoNeural`,
+//! `lark:moss-nano/default` (engine/voice) or `cosy:default` (the narrator).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -150,9 +153,35 @@ impl Tts {
         })
     }
 
-    /// The Edge voices for Chinese, English and Japanese: the ones in
-    /// [`EDGE_VOICES`] first, then the rest of what Edge offers.
+    /// The voices for Chinese, English and Japanese: the Edge ones in
+    /// [`EDGE_VOICES`], then Lark's while it is running, then the rest of Edge's.
     pub async fn voices(&self) -> Vec<Voice> {
+        let mut out = self.edge_voice_list().await;
+        // Asked every time, so voices and engines added in Lark show up without a restart.
+        match self.lark_voices().await {
+            Ok(lark) => drop(out.splice(EDGE_VOICES.len()..EDGE_VOICES.len(), lark)),
+            Err(e) => tracing::debug!("Lark voices: {e:#}"),
+        }
+        out
+    }
+
+    /// Every pairing of Lark's engines and voices, for each language: clone
+    /// voices speak whatever language they are given.
+    async fn lark_voices(&self) -> Result<Vec<Voice>> {
+        let engines = self.lark.engines().await?;
+        let voices = self.lark.voice_names().await?;
+        let mut out = Vec::new();
+        for lang in [Lang::Zh, Lang::En, Lang::Ja] {
+            for e in &engines {
+                for v in &voices {
+                    out.push(Voice { id: format!("lark:{}/{v}", e.id), lang, name: format!("Lark · {} · {v}", e.label) });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn edge_voice_list(&self) -> Vec<Voice> {
         if let Some(v) = self.edge_voices.lock().unwrap().clone() {
             return v;
         }
@@ -270,8 +299,12 @@ impl Tts {
         let (provider, name) = voice.split_once(':').ok_or_else(|| anyhow!("bad voice id {voice}"))?;
         let mut words = Vec::new();
         let (bytes, ext) = match provider {
-            // The narrator queues on Lark's GPU; it must not hold up the fast voices' permits.
-            "cosy" => (self.lark.tts(text, name).await?, "wav"),
+            // Lark queues on its GPU; it must not hold up the Edge voices' permits.
+            "cosy" => (self.lark.tts(text, name, &self.lark.cfg.engine, &self.lark.cfg.style).await?, "wav"),
+            "lark" => {
+                let (engine, name) = name.split_once('/').ok_or_else(|| anyhow!("bad voice id {voice}"))?;
+                (self.lark.tts(text, name, engine, "").await?, "wav")
+            }
             "edge" => {
                 let _permit = self.permits.acquire().await?;
                 let (audio, w) = edge_say(text, name).await?;
@@ -357,9 +390,14 @@ impl Lark {
         Ok(resp)
     }
 
-    async fn check(&self) -> Result<Vec<String>> {
+    /// The voices to clone from: clips in Lark's `voices` folder.
+    async fn voice_names(&self) -> Result<Vec<String>> {
         let resp = self.send(self.http.get(self.url("/voices")).timeout(Duration::from_secs(5))).await?;
-        let voices: Vec<String> = resp.json().await?;
+        Ok(resp.json().await?)
+    }
+
+    async fn check(&self) -> Result<Vec<String>> {
+        let voices = self.voice_names().await?;
         if !voices.contains(&self.cfg.voice) {
             bail!("Lark 没有声音 {:?}（它有 {}）", self.cfg.voice, voices.join("、"));
         }
@@ -385,11 +423,10 @@ impl Lark {
         Ok(all.into_iter().filter(|e| e.kind == "tts").map(|e| e.engine).collect())
     }
 
-    /// The narrator, as WAV. `strict`: a voice Lark lacks is an error (404), not its default voice.
-    async fn tts(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
-        let body = serde_json::json!({
-            "text": text, "voice": voice, "speed": 1.0, "style": self.cfg.style, "engine": self.cfg.engine, "strict": true,
-        });
+    /// A Lark voice, as WAV; `engine` empty for Lark's default. `strict`: a
+    /// voice Lark lacks is an error (404), not its default voice.
+    async fn tts(&self, text: &str, voice: &str, engine: &str, style: &str) -> Result<Vec<u8>> {
+        let body = serde_json::json!({ "text": text, "voice": voice, "speed": 1.0, "style": style, "engine": engine, "strict": true });
         // A long sentence takes a minute or more on an older GPU, longer behind other apps' requests.
         let req = self.http.post(self.url("/tts")).json(&body).timeout(Duration::from_secs(900));
         Ok(self.send(req).await?.bytes().await?.to_vec())
@@ -476,21 +513,38 @@ mod tests {
         assert!(format!("{:#}", test_lark(&missing).await.unwrap_err()).contains("没有模型"));
     }
 
+    /// Needs Lark running with MOSS-Nano; run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn lark_voices_speak_live() {
+        let dir = std::env::temp_dir().join("auris-lark-live");
+        let _ = std::fs::remove_dir_all(&dir);
+        let tts = Tts::new(dir.clone(), LarkConfig::default()).unwrap();
+        let voices = tts.voices().await;
+        let id = "lark:moss-nano/default";
+        assert!(voices.iter().any(|v| v.id == id && v.lang == Lang::Ja), "{voices:?}");
+        let clip = tts.clip("你好，这是一个测试。", id).await.unwrap();
+        assert_eq!(clip.ext, "wav");
+        assert!(tts.words(&clip).is_none());
+        assert!(tts.clip("你好", "lark:no-such-engine/default").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Needs Lark running; run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore]
     async fn lark_narrates() {
         let lark = Lark::new(LarkConfig::default());
-        let wav = lark.tts("你好，这是一个测试。", "default").await.unwrap();
+        let wav = lark.tts("你好，这是一个测试。", "default", "", "").await.unwrap();
         assert_eq!(&wav[..4], b"RIFF");
-        assert!(lark.tts("你好", "no-such-voice").await.is_err());
+        assert!(lark.tts("你好", "no-such-voice", "", "").await.is_err());
     }
 
     #[tokio::test]
     async fn lark_down_says_how_to_start_it() {
         // Nothing listens on port 9 (discard) here.
         let lark = Lark::new(LarkConfig { url: "http://127.0.0.1:9".into(), ..LarkConfig::default() });
-        let err = format!("{:#}", lark.tts("你好", "default").await.unwrap_err());
+        let err = format!("{:#}", lark.tts("你好", "default", "", "").await.unwrap_err());
         assert!(err.contains("start.ps1"), "{err}");
     }
 
