@@ -1,0 +1,100 @@
+# Pushing a v* tag builds the Windows installer and attaches it to that tag's release on Forgejo. Runs on
+# the shared instance-wide Windows runner of git.forgotway.com (label windows-x64, host mode), which has
+# Git, the Visual Studio C++ tools and NSIS but only Windows PowerShell 5.1: this installs Node and Rust
+# for itself.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  windows:
+    runs-on: windows-x64
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    env:
+      # Windows PowerShell's default execution policy refuses the step script files.
+      PSExecutionPolicyPreference: Bypass
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Check the tag matches the version
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ($tauri -ne $tag -or $cargo -ne $tag) {
+            throw "Tag v$tag doesn't match tauri.conf.json ($tauri) / Cargo.toml ($cargo)"
+          }
+
+      # Rust stays in the runner account's profile, and so does the target directory, so later releases
+      # only rebuild what changed.
+      - name: Set up Rust
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoBin = "$env:USERPROFILE\.cargo\bin"
+          if (-not (Test-Path "$cargoBin\cargo.exe")) {
+            $init = Join-Path $env:RUNNER_TEMP "rustup-init.exe"
+            Invoke-WebRequest https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable --no-modify-path
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+          }
+          & "$cargoBin\rustup.exe" update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup update failed" }
+          Add-Content $env:GITHUB_PATH $cargoBin
+          Add-Content $env:GITHUB_ENV "CARGO_TARGET_DIR=$env:USERPROFILE\.cache\auris\target"
+
+      # auris-server embeds web/dist into release builds, so the UI has to be built before Cargo runs.
+      - name: Build the web UI
+        run: |
+          npm --prefix web ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          npm --prefix web run build
+          if ($LASTEXITCODE -ne 0) { throw "web build failed" }
+
+      # The repo has no Tauri CLI of its own; this one matches the tauri 2.12 crate in Cargo.lock.
+      - name: Build the installer
+        run: |
+          npx --yes @tauri-apps/cli@2.12.4 build
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+
+      - name: Publish the release
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $api = "${{ github.server_url }}/api/v1/repos/${{ github.repository }}"
+          $headers = @{ Authorization = "token $env:TOKEN" }
+
+          $exe = Get-ChildItem "$env:CARGO_TARGET_DIR\release\bundle\nsis\*_$($tag.TrimStart('v'))_*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "No NSIS installer found for $tag" }
+          $sum = "$($exe.FullName).sha256"
+          "$((Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower())  $($exe.Name)" | Set-Content $sum -NoNewline
+
+          try {
+            $release = Invoke-RestMethod "$api/releases/tags/$tag" -Headers $headers
+          } catch {
+            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+            $body = @{ tag_name = $tag; name = "Auris $tag"; prerelease = $tag.Contains("-") } | ConvertTo-Json
+            $release = Invoke-RestMethod "$api/releases" -Method Post -Headers $headers -ContentType "application/json" -Body $body
+          }
+
+          foreach ($file in @($exe.FullName, $sum)) {
+            $name = Split-Path $file -Leaf
+            # Re-running the job replaces what an earlier run uploaded.
+            foreach ($old in $release.assets | Where-Object name -eq $name) {
+              Invoke-RestMethod "$api/releases/$($release.id)/assets/$($old.id)" -Method Delete -Headers $headers
+            }
+            # Windows PowerShell has no -Form; curl.exe ships with Windows.
+            curl.exe -fsS -X POST -H "Authorization: token $env:TOKEN" -F "attachment=@$file" "$api/releases/$($release.id)/assets?name=$name" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Uploading $name failed" }
+            Write-Host "Uploaded $name"
+          }
