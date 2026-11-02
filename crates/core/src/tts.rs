@@ -2,9 +2,10 @@
 //! - **Fast** voices answer while you listen: `edge`, the neural voices behind
 //!   Edge's Read Aloud, fetched online straight from Auris, with when each
 //!   word is spoken.
-//! - The **narrator** is CosyVoice on the GPU of Lark, the speech service the
-//!   apps on this machine share (`D:\Code\project\lark`,
-//!   `http://127.0.0.1:9233` by default; `POST /tts`): far more
+//! - The **narrator** is a cloned voice on the GPU of Lark, the speech service
+//!   the apps on this machine share (`D:\Code\project\lark`,
+//!   `http://127.0.0.1:9233` by default; `POST /tts`), by whichever of its
+//!   engines is configured (CosyVoice, Qwen3-TTS, MOSS-Nano...): far more
 //!   natural but slower than real time on older GPUs, so whole books are
 //!   generated ahead in the background and played from the cache once there.
 //!
@@ -88,8 +89,11 @@ pub fn align_words(display: &str, words: &[WordTime]) -> Vec<WordSpan> {
 #[serde(default)]
 pub struct LarkConfig {
     pub url: String,
-    /// A CosyVoice voice Lark knows (`GET /voices`): a short clip in its `voices` folder.
+    /// A voice Lark knows (`GET /voices`): a short clip in its `voices` folder.
     pub voice: String,
+    /// The Lark engine that speaks it (`GET /engines`), e.g. `cosyvoice` or
+    /// `qwen-tts`; empty for whichever Lark gives apps by default.
+    pub engine: String,
     /// A spoken instruction for the delivery; empty for the clip's own manner.
     pub style: String,
 }
@@ -99,6 +103,7 @@ impl Default for LarkConfig {
         Self {
             url: "http://127.0.0.1:9233".into(),
             voice: "default".into(),
+            engine: String::new(),
             style: "请用平稳、自然、娓娓道来的有声书朗读语气来念".into(),
         }
     }
@@ -199,9 +204,22 @@ impl Tts {
         &self.lark.cfg.style
     }
 
+    /// The narrator's Lark engine; empty for Lark's default.
+    pub fn narrator_engine(&self) -> &str {
+        &self.lark.cfg.engine
+    }
+
     pub fn key(&self, text: &str, voice: &str) -> String {
-        // The narrator's delivery instruction changes the audio as much as the voice does.
-        let style = &self.lark.cfg.style;
+        // The narrator's engine and delivery instruction change the audio as much as the voice does.
+        // Lark's default engine is left out, so audio made before engines could be chosen is still found.
+        let Lark { cfg: LarkConfig { engine, style, .. }, .. } = &self.lark;
+        let narrated;
+        let voice = if voice.starts_with("cosy:") && !engine.is_empty() {
+            narrated = format!("{voice}@{engine}");
+            &narrated
+        } else {
+            voice
+        };
         let digest = if voice.starts_with("cosy:") && !style.is_empty() {
             Sha256::digest(format!("{voice}|{style}|{text}"))
         } else {
@@ -276,9 +294,28 @@ impl Tts {
     }
 }
 
-/// Lark's CosyVoice voices; fails if it is down or lacks the configured voice.
+/// Lark's voices; fails if it is down or lacks the configured voice or engine.
 pub async fn test_lark(cfg: &LarkConfig) -> Result<Vec<String>> {
     Lark::new(cfg.clone()).check().await
+}
+
+/// One of Lark's speech engines, from `GET /engines`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LarkEngine {
+    pub id: String,
+    /// The model, e.g. `Fun-CosyVoice3-0.5B`.
+    pub label: String,
+    /// In GPU memory now; one that is not is loaded when first asked for.
+    #[serde(default)]
+    pub loaded: bool,
+    /// The one apps get when they name none.
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// The engines Lark can speak with.
+pub async fn lark_engines(cfg: &LarkConfig) -> Result<Vec<LarkEngine>> {
+    Lark::new(cfg.clone()).engines().await
 }
 
 /// The HTTP client for Lark.
@@ -326,12 +363,33 @@ impl Lark {
         if !voices.contains(&self.cfg.voice) {
             bail!("Lark 没有声音 {:?}（它有 {}）", self.cfg.voice, voices.join("、"));
         }
+        if !self.cfg.engine.is_empty() {
+            let engines = self.engines().await?;
+            if !engines.iter().any(|e| e.id == self.cfg.engine) {
+                let ids: Vec<_> = engines.iter().map(|e| e.id.as_str()).collect();
+                bail!("Lark 没有模型 {:?}（它有 {}）", self.cfg.engine, ids.join("、"));
+            }
+        }
         Ok(voices)
     }
 
-    /// CosyVoice, as WAV. `strict`: a voice Lark lacks is an error (404), not its default voice.
+    async fn engines(&self) -> Result<Vec<LarkEngine>> {
+        #[derive(Deserialize)]
+        struct Entry {
+            kind: String,
+            #[serde(flatten)]
+            engine: LarkEngine,
+        }
+        let resp = self.send(self.http.get(self.url("/engines")).timeout(Duration::from_secs(5))).await?;
+        let all: Vec<Entry> = resp.json().await?;
+        Ok(all.into_iter().filter(|e| e.kind == "tts").map(|e| e.engine).collect())
+    }
+
+    /// The narrator, as WAV. `strict`: a voice Lark lacks is an error (404), not its default voice.
     async fn tts(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
-        let body = serde_json::json!({ "text": text, "voice": voice, "speed": 1.0, "style": self.cfg.style, "strict": true });
+        let body = serde_json::json!({
+            "text": text, "voice": voice, "speed": 1.0, "style": self.cfg.style, "engine": self.cfg.engine, "strict": true,
+        });
         // A long sentence takes a minute or more on an older GPU, longer behind other apps' requests.
         let req = self.http.post(self.url("/tts")).json(&body).timeout(Duration::from_secs(900));
         Ok(self.send(req).await?.bytes().await?.to_vec())
@@ -410,6 +468,17 @@ mod tests {
     /// Needs Lark running; run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore]
+    async fn lark_lists_engines() {
+        let engines = lark_engines(&LarkConfig::default()).await.unwrap();
+        assert!(engines.iter().any(|e| e.id == "cosyvoice"), "{engines:?}");
+        assert_eq!(engines.iter().filter(|e| e.default).count(), 1, "{engines:?}");
+        let missing = LarkConfig { engine: "no-such-engine".into(), ..LarkConfig::default() };
+        assert!(format!("{:#}", test_lark(&missing).await.unwrap_err()).contains("没有模型"));
+    }
+
+    /// Needs Lark running; run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
     async fn lark_narrates() {
         let lark = Lark::new(LarkConfig::default());
         let wav = lark.tts("你好，这是一个测试。", "default").await.unwrap();
@@ -444,6 +513,15 @@ mod tests {
         let dir = std::env::temp_dir();
         let a = Tts::new(dir.clone(), LarkConfig::default()).unwrap();
         let b = Tts::new(dir, LarkConfig { style: String::new(), ..LarkConfig::default() }).unwrap();
+        assert_ne!(a.key("你好", "cosy:default"), b.key("你好", "cosy:default"));
+        assert_eq!(a.key("你好", "edge:x"), b.key("你好", "edge:x"));
+    }
+
+    #[test]
+    fn narrator_engine_changes_the_key() {
+        let dir = std::env::temp_dir();
+        let a = Tts::new(dir.clone(), LarkConfig::default()).unwrap();
+        let b = Tts::new(dir, LarkConfig { engine: "qwen-tts".into(), ..LarkConfig::default() }).unwrap();
         assert_ne!(a.key("你好", "cosy:default"), b.key("你好", "cosy:default"));
         assert_eq!(a.key("你好", "edge:x"), b.key("你好", "edge:x"));
     }

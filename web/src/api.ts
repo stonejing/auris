@@ -98,7 +98,7 @@ export interface Clip {
   words: WordSpan[];
 }
 
-/** Whole-book narration by CosyVoice, through the local Lark speech service. */
+/** Whole-book narration by one of the local Lark speech service's engines. */
 export interface Pregen {
   queued: boolean;
   done_at: string | null;
@@ -111,7 +111,19 @@ export interface Pregen {
   error: string | null;
   eta_secs: number | null;
   voice: string;
+  /** The Lark engine; empty for Lark's default. */
+  engine: string;
   style: string;
+}
+
+/** One of the engines Lark can narrate with. */
+export interface LarkEngine {
+  id: string;
+  /** The model, e.g. Fun-CosyVoice3-0.5B. */
+  label: string;
+  loaded: boolean;
+  /** The one Lark gives apps that name none. */
+  default: boolean;
 }
 
 export interface Note {
@@ -269,6 +281,8 @@ export interface ConfigView {
   gemini_model: string;
   lark_url: string;
   narrator_voice: string;
+  /** The Lark engine for narration; empty for Lark's default. */
+  narrator_engine: string;
   narrator_style: string;
   happypath: Secret;
   happypath_url: string;
@@ -296,6 +310,7 @@ export interface ConfigPatch {
   gemini_model?: string;
   lark_url?: string;
   narrator_voice?: string;
+  narrator_engine?: string;
   narrator_style?: string;
   happypath_key?: string;
   happypath_url?: string;
@@ -430,6 +445,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     }),
+  larkEngines: () => request<LarkEngine[]>("/config/lark/engines"),
   testService: (what: "gemini" | "lark" | "happypath") => request<TestResult>(`/config/test/${what}`, { method: "POST" }),
   previewVoice: (voice: string, lang: Lang) =>
     request<{ url: string }>("/tts/preview", {

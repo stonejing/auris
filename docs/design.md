@@ -105,7 +105,7 @@ Edge 语音由 Auris 直接合成；精品朗读交给本机共享的语音服�
 | Provider | 用途 |
 |---|---|
 | **Edge**（默认，`edge:`） | 快速语音，边听边生成：Auris 用 `msedge-tts` 直连 Edge 的朗读服务，要联网，不经过 Lark。返回 MP3 和每个词的起止时间（WordBoundary），用来高亮正在念的词。可选音色来自 Edge 的声音列表（中、英、日），连不上时只列内置的几个 |
-| **CosyVoice**（`cosy:`） | 精品朗读：Lark 的 `POST /tts`，在显卡上排队，比实时慢，所以在后台按整本书预先生成，播放时有就用。返回 WAV |
+| **精品朗读**（`cosy:`） | Lark 的 `POST /tts`，用设置里选的模型（`engine`：`cosyvoice`、`qwen-tts`、`moss-nano`，空为 Lark 默认），在显卡上排队，比实时慢，所以在后台按整本书预先生成，播放时有就用。返回 WAV |
 
 Lark 没启动时，Edge 语音不受影响；精品朗读的试听会报“连不上 Lark 语音服务……请先启动 Lark”，后台预生成暂停并每 30 秒重试。
 

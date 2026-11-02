@@ -5,6 +5,7 @@ import {
   type ConfigView,
   type Lang,
   type LibrariesView,
+  type LarkEngine,
   type LibraryInfo,
   type SettingsView,
   type TestResult,
@@ -159,7 +160,7 @@ export function SettingsPage({
             <Section
               id="lark"
               title="语音服务（Lark）"
-              desc="精品朗读由本机的 Lark 语音服务用 CosyVoice 在后台为整本书预先生成；Edge 语音由 Auris 直接联网合成，不需要 Lark。重启后生效。"
+              desc="精品朗读由本机的 Lark 语音服务（CosyVoice、Qwen3-TTS 等模型）在后台为整本书预先生成；Edge 语音由 Auris 直接联网合成，不需要 Lark。重启后生效。"
             >
               <NarratorSettings cfg={cfg} save={save} />
             </Section>
@@ -620,23 +621,47 @@ function PaperSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
 function NarratorSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
   const [url, setUrl] = useState(cfg.lark_url);
   const [voice, setVoice] = useState(cfg.narrator_voice);
+  const [engine, setEngine] = useState(cfg.narrator_engine);
   const [style, setStyle] = useState(cfg.narrator_style);
-  const dirty = url !== cfg.lark_url || voice !== cfg.narrator_voice || style !== cfg.narrator_style;
+  const [engines, setEngines] = useState<LarkEngine[] | null>(null);
+  const [enginesError, setEnginesError] = useState<string | null>(null);
+  const dirty =
+    url !== cfg.lark_url || voice !== cfg.narrator_voice || engine !== cfg.narrator_engine || style !== cfg.narrator_style;
+
+  useEffect(() => {
+    api.larkEngines().then(setEngines, (e: Error) => setEnginesError(e.message));
+  }, [cfg.lark_url]);
+  const larkDefault = engines?.find((e) => e.default);
 
   return (
     <>
       <Row label="服务地址" hint={<>默认 http://127.0.0.1:9233；没启动时运行 D:\Code\project\lark\start.ps1</>}>
         <input className="text" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} />
       </Row>
+      <Row
+        label="精品朗读模型"
+        hint={enginesError ? `读不到 Lark 的模型列表：${enginesError}` : "换模型后已生成的音频不再复用，需要重新预生成；没加载的模型第一次用时由 Lark 自动加载"}
+      >
+        <select value={engine} onChange={(e) => setEngine(e.target.value)}>
+          <option value="">跟随 Lark 默认{larkDefault ? `（${larkDefault.label}）` : ""}</option>
+          {engines?.map((e) => (
+            <option key={e.id} value={e.id}>
+              {e.label}
+              {e.loaded ? "" : "（未加载）"}
+            </option>
+          ))}
+          {engine && !engines?.some((e) => e.id === engine) && <option value={engine}>{engine}</option>}
+        </select>
+      </Row>
       <Row label="精品朗读声音" hint="Lark 的 voices 文件夹里的声音名">
         <input className="text" value={voice} onChange={(e) => setVoice(e.target.value)} spellCheck={false} />
       </Row>
-      <Row label="朗读风格" hint="给模型的语气指令；改了以后已生成的音频不再复用">
+      <Row label="朗读风格" hint="给模型的语气指令（只有 CosyVoice 会照做）；改了以后已生成的音频不再复用">
         <textarea className="text" rows={2} value={style} onChange={(e) => setStyle(e.target.value)} />
       </Row>
       <div className="set-actions">
         <TestButton what="lark" />
-        <button className="btn" disabled={!dirty} onClick={() => void save({ lark_url: url, narrator_voice: voice, narrator_style: style })}>
+        <button className="btn" disabled={!dirty} onClick={() => void save({ lark_url: url, narrator_voice: voice, narrator_engine: engine, narrator_style: style })}>
           保存
         </button>
       </div>

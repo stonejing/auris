@@ -5,9 +5,9 @@
 ## 语音
 
 - 快速语音：Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），边听边生成，带逐词时间戳用来高亮；
-- 精品朗读：CosyVoice，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
+- 精品朗读：克隆音色，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。模型可以在设置页选 Lark 里的任意一个（CosyVoice、Qwen3-TTS、MOSS-Nano，`GET /engines`），不选就跟随 Lark 的默认模型；换模型后会重新生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
 
-Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的声音和语气，并测试连接。
+Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的模型、声音和语气，并测试连接。
 
 ## 运行
 
@@ -39,12 +39,12 @@ Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows
 ```json
 {
   "gemini": { "key": "<Gemini API key>", "model": "gemini-3.1-flash-lite" },
-  "lark": { "url": "http://127.0.0.1:9233", "voice": "default", "style": "请用平稳、自然、娓娓道来的有声书朗读语气来念" },
+  "lark": { "url": "http://127.0.0.1:9233", "voice": "default", "engine": "", "style": "请用平稳、自然、娓娓道来的有声书朗读语气来念" },
   "library": "D:\\path\\to\\Calibre 书库"
 }
 ```
 
-所有字段都可省略。`gemini` 用于划词翻译（结果缓存在数据库里，同一段只调用一次）；`lark` 是语音服务的地址和精品朗读的声音、语气（旧版本写的 `cosyvoice` 也认）。环境变量优先于文件：
+所有字段都可省略。`gemini` 用于划词翻译（结果缓存在数据库里，同一段只调用一次）；`lark` 是语音服务的地址和精品朗读的声音、模型（`engine`，空为 Lark 默认）、语气（旧版本写的 `cosyvoice` 也认）。环境变量优先于文件：
 
 | 变量 | 默认 |
 |---|---|

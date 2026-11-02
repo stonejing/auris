@@ -74,6 +74,8 @@ pub struct ConfigView {
     gemini_model: String,
     lark_url: String,
     narrator_voice: String,
+    /// The Lark engine for narration; empty for Lark's default.
+    narrator_engine: String,
     narrator_style: String,
     happypath: Secret,
     happypath_url: String,
@@ -101,7 +103,7 @@ pub struct ConfigView {
 
 /// Whether anything the server was started with differs from `config.json` now.
 fn differs_from_running(running: &Config, saved: &Config) -> bool {
-    let lark = |c: &Config| (c.lark.url.clone(), c.lark.voice.clone(), c.lark.style.clone());
+    let lark = |c: &Config| (c.lark.url.clone(), c.lark.voice.clone(), c.lark.engine.clone(), c.lark.style.clone());
     lark(running) != lark(saved)
         || running.bind != saved.bind
         || running.port != saved.port
@@ -156,6 +158,7 @@ fn view(s: &AppState) -> Result<ConfigView, ApiError> {
         gemini_model: saved.gemini.as_ref().map(|g| g.model.clone()).unwrap_or_else(|| "gemini-3.1-flash-lite".into()),
         lark_url: saved.lark.url.clone(),
         narrator_voice: saved.lark.voice.clone(),
+        narrator_engine: saved.lark.engine.clone(),
         narrator_style: saved.lark.style.clone(),
         happypath: secret(saved.happypath.as_ref().map(|h| h.key.as_str())),
         happypath_url: saved.happypath.as_ref().map(|h| h.url.clone()).unwrap_or_default(),
@@ -187,6 +190,8 @@ pub struct ConfigPatch {
     gemini_model: Option<String>,
     lark_url: Option<String>,
     narrator_voice: Option<String>,
+    /// `""` goes back to Lark's default engine.
+    narrator_engine: Option<String>,
     narrator_style: Option<String>,
     happypath_key: Option<String>,
     happypath_url: Option<String>,
@@ -250,7 +255,7 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
             return Err(ApiError::unprocessable("Lark 地址要以 http:// 或 https:// 开头，默认是 http://127.0.0.1:9233"));
         }
     }
-    if p.lark_url.is_some() || p.narrator_voice.is_some() || p.narrator_style.is_some() {
+    if p.lark_url.is_some() || p.narrator_voice.is_some() || p.narrator_engine.is_some() || p.narrator_style.is_some() {
         // Older versions called this section `cosyvoice`.
         if !json.contains_key("lark") {
             if let Some(old) = json.remove("cosyvoice") {
@@ -258,9 +263,10 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
             }
         }
         let sec = section(&mut json, "lark");
-        for (field, value) in [("url", &p.lark_url), ("voice", &p.narrator_voice), ("style", &p.narrator_style)] {
+        let fields = [("url", &p.lark_url), ("voice", &p.narrator_voice), ("engine", &p.narrator_engine), ("style", &p.narrator_style)];
+        for (field, value) in fields {
             if let Some(v) = value {
-                // The style may legitimately be empty (the voice clip's own manner).
+                // The style may legitimately be empty (the voice clip's own manner), and so may the engine (Lark's default).
                 sec.insert(field.into(), Value::String(v.trim().into()));
             }
         }
@@ -324,6 +330,12 @@ pub struct TestResult {
     message: String,
 }
 
+/// The engines Lark can narrate with, at the *saved* address.
+pub async fn lark_engines() -> ApiResult<Vec<tts::LarkEngine>> {
+    let cfg = Config::from_env()?;
+    tts::lark_engines(&cfg.lark).await.map(Json).map_err(|e| ApiError::unprocessable(format!("{e:#}")))
+}
+
 /// Checks the *saved* settings, so a new key can be tried before restarting.
 pub async fn test_service(UrlPath(what): UrlPath<String>) -> ApiResult<TestResult> {
     let cfg = Config::from_env()?;
@@ -361,7 +373,10 @@ pub async fn test_service(UrlPath(what): UrlPath<String>) -> ApiResult<TestResul
         },
         "lark" => tts::test_lark(&cfg.lark)
             .await
-            .map(|voices| format!("Lark 在线，精品朗读可用声音：{}", voices.join("、"))),
+            .map(|voices| {
+                let engine = if cfg.lark.engine.is_empty() { "Lark 默认模型" } else { cfg.lark.engine.as_str() };
+                format!("Lark 在线，精品朗读用{engine}，可用声音：{}", voices.join("、"))
+            }),
         _ => return Err(ApiError::not_found("unknown service")),
     };
     Ok(Json(match result {

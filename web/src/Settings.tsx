@@ -65,7 +65,7 @@ export function SettingsPanel({
       <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，精品朗读由本机的 Lark 语音服务提供。</p>
       <label className="check">
         <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
-        <span>优先播放精品朗读（Lark 用 CosyVoice 预生成的音频）</span>
+        <span>优先播放精品朗读（Lark 预生成的音频）</span>
       </label>
       {bookKey !== undefined && <Narration bookKey={bookKey} />}
     </div>
@@ -123,7 +123,10 @@ function Narration({ bookKey }: { bookKey: string }) {
     <div className="narration">
       <div className="narration-head">
         <strong>精品朗读</strong>
-        <span className="muted small">{state.voice.replace(/^cosy:/, "")}</span>
+        <span className="muted small">
+          {state.voice.replace(/^cosy:/, "")}
+          {state.engine && ` · ${state.engine}`}
+        </span>
       </div>
       <div className="progress" title={`${state.done} / ${state.total} 句`}>
         <div style={{ width: `${pct}%` }} />

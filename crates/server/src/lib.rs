@@ -197,6 +197,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/translate", post(translate_text))
         .route("/config", get(settings::get_config).put(settings::put_config))
         .route("/config/test/{what}", post(settings::test_service))
+        .route("/config/lark/engines", get(settings::lark_engines))
         .route("/tts/preview", post(settings::preview_voice))
         .route("/cache/audio", delete(settings::clear_audio))
         .route("/libraries", get(settings::list_libraries).post(settings::add_library))
@@ -509,6 +510,8 @@ struct PregenView {
     /// Rough time left for this book at the current pace.
     eta_secs: Option<f64>,
     voice: String,
+    /// The Lark engine; empty for Lark's default.
+    engine: String,
     style: String,
 }
 
@@ -537,6 +540,7 @@ async fn pregen_view(s: &Arc<AppState>, key: &BookKey) -> Result<PregenView, Api
         error: status.error,
         eta_secs,
         voice: s.tts.narrator(),
+        engine: s.tts.narrator_engine().to_string(),
         style: s.tts.narrator_style().to_string(),
     })
 }
