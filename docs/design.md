@@ -159,6 +159,35 @@ Lark 没启动时，播放和试听会报“连不上 Lark 语音服务……请
 - Card 增加可选字段 `source_ref`（locator）和 `source_sentence`。
 - 增加一个本机 API Key 认证方式（或者由 Auris 保存一个账号来换 JWT），供 Auris 调用。
 
+## 6.4 读论文：Zotero 里的 PDF
+
+论文不听，只看。Auris 在这里只管语言学习这一层：自动标出生词、查词、整句翻译、笔记，笔记写进 Obsidian。
+
+**来源：Zotero（只读）。** 论文由 Zotero 集中管理。Zotero 运行时独占锁住 `zotero.sqlite`，所以 Auris 把它复制一份到缓存目录（`%LOCALAPPDATA%\auris\zotero.sqlite`，源文件变了才重新复制），从副本里读 PDF 附件和它所属条目的标题、作者、日期、分类。PDF 本身从 Zotero 的 `storage\<附件 key>\` 读，链接文件按绝对路径读。论文用 Zotero 附件的 key（8 位）命名。数据目录取 Zotero 设置里的 `dataDir`，没有就用 `%USERPROFILE%\Zotero`；`config.json` 的 `zotero` 可以改。
+
+**阅读。** 前端用 pdf.js 原样渲染（双栏、公式、图表都保留），每页上面叠一层透明的文字层，用来点词、选句。页面按需渲染，记住读到第几页。
+
+**生词：完全复用 Happy Path。** 和 EPUB 章节一样走 `english_terms → base_forms → lexicon/status → mark_for`，区别只是文字来自前端从 PDF 里抽出的全文（一次发整篇，服务端分批，缓存 10 分钟）。标记用 CSS Custom Highlight API 画在文字层上，不改动 DOM。查词、“我认识”也走 Happy Path，来源写成 `zotero:<附件 key>/p<页>`，例句是前端从页面文字里截出的那一句。查到的词同时记一份在本地 `paper_words`，用来写进 Obsidian。
+
+**翻译。** 复用 `/translate`（Gemini，按上下文，结果缓存）。PDF 里行末的连字符断词（`trans-` + `lation`）在抽文字时拼回去。
+
+**笔记 → Obsidian。** 笔记存在 `paper_notes(paper, page, quote, note)`。每次增删改笔记或查词后，Auris 把这篇论文写成 Obsidian 库里的一个 Markdown 文件（`config.json` 的 `obsidian`，例如 `D:\OneDrive\ApplicationData\Obsidian\80_research`），文件名是论文标题：
+
+- 新文件带 frontmatter（标题、作者、年份、Zotero 链接、标签）；
+- Auris 只改 `<!-- auris:begin -->` 和 `<!-- auris:end -->` 之间的部分（划线与笔记、生词表），文件里其他内容是用户自己的，不动；
+- 每条笔记附 `zotero://open-pdf/library/items/<key>?page=N`，点开回到 Zotero 里的那一页。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/papers` | Zotero 里的论文 PDF 及读到的页 |
+| GET | `/papers/{key}/pdf` | PDF 文件 |
+| PUT | `/papers/{key}/progress` | 读到第几页 |
+| GET/POST | `/papers/{key}/notes`，PATCH/DELETE `/paper-notes/{id}` | 笔记 |
+| POST | `/papers/{key}/marks` | 整篇的生词标记（Happy Path） |
+| POST | `/papers/{key}/lookup`、`/papers/{key}/known` | 查词、我认识（Happy Path） |
+| GET | `/papers/{key}/words` | 这篇查过的词 |
+| POST | `/papers/{key}/export` | 立即写入 Obsidian，返回文件路径 |
+
 ## 7. 分阶段
 
 | 阶段 | 内容 |

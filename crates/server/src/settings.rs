@@ -79,6 +79,12 @@ pub struct ConfigView {
     happypath_url: String,
     /// Lookups waiting to be resent to Happy Path.
     happypath_pending: i64,
+    /// Zotero's data directory; empty when none was found.
+    zotero_dir: String,
+    /// `zotero.sqlite` is there.
+    zotero_ok: bool,
+    /// The Obsidian folder paper notes go to; empty when not set.
+    obsidian_dir: String,
     lan: bool,
     port: u16,
     /// Addresses a phone on the same network can open (when `lan` is on and applied).
@@ -154,6 +160,9 @@ fn view(s: &AppState) -> Result<ConfigView, ApiError> {
         happypath: secret(saved.happypath.as_ref().map(|h| h.key.as_str())),
         happypath_url: saved.happypath.as_ref().map(|h| h.url.clone()).unwrap_or_default(),
         happypath_pending,
+        zotero_dir: saved.zotero.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+        zotero_ok: saved.zotero.as_ref().is_some_and(|d| d.join("zotero.sqlite").is_file()),
+        obsidian_dir: saved.obsidian.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
         lan,
         port: saved.port,
         lan_urls,
@@ -181,6 +190,10 @@ pub struct ConfigPatch {
     narrator_style: Option<String>,
     happypath_key: Option<String>,
     happypath_url: Option<String>,
+    /// `""` goes back to the folder Zotero itself uses.
+    zotero_dir: Option<String>,
+    /// `""` stops writing notes to Obsidian.
+    obsidian_dir: Option<String>,
     lan: Option<bool>,
     port: Option<u16>,
 }
@@ -259,6 +272,22 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
             json.remove("bind");
         }
     }
+    for (name, value) in [("zotero", &p.zotero_dir), ("obsidian", &p.obsidian_dir)] {
+        match value.as_deref().map(str::trim) {
+            Some("") => {
+                json.remove(name);
+            }
+            Some(dir) => {
+                json.insert(name.into(), json!(dir));
+            }
+            None => {}
+        }
+    }
+    if let Some(dir) = p.zotero_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        if !std::path::Path::new(dir).join("zotero.sqlite").is_file() {
+            return Err(ApiError::unprocessable("这个文件夹里没有 zotero.sqlite（Zotero 的数据目录在 Zotero 的 设置 → 高级 → 文件和文件夹 里）"));
+        }
+    }
     if let Some(port) = p.port {
         if port < 1024 {
             return Err(ApiError::unprocessable("端口要在 1024–65535 之间"));
@@ -281,6 +310,11 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
     // So does Happy Path.
     *s.happypath.write().unwrap() = saved.happypath.map(|h| Arc::new(HappyPath::new(h)));
     s.hp_marks.lock().unwrap().clear();
+    s.paper_marks.lock().unwrap().clear();
+    // Papers and their notes follow the new folders at once.
+    *s.zotero.write().unwrap() = saved.zotero.map(|d| Arc::new(auris_core::zotero::Zotero::new(d, &saved.cache_dir)));
+    *s.papers.lock().unwrap() = None;
+    *s.obsidian.write().unwrap() = saved.obsidian;
     Ok(Json(view(&s)?))
 }
 

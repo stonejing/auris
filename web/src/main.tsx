@@ -1,12 +1,16 @@
-import { StrictMode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { StrictMode, Suspense, lazy, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { api, serverDown, type BookDetail, type SettingsView } from "./api";
 import { Engine } from "./engine";
 import { Library } from "./Library";
 import { MiniPlayer } from "./MiniPlayer";
+import { Papers } from "./Papers";
 import { Player } from "./Player";
 import { SettingsPage } from "./SettingsPage";
 import "./styles.css";
+
+/** The PDF reader brings pdf.js along; loaded only when a paper is opened. */
+const PaperReader = lazy(() => import("./PaperReader").then((m) => ({ default: m.PaperReader })));
 
 /**
  * `#/` is the library, `#/book/<library>/<id>` the player, `#/settings` the
@@ -22,6 +26,13 @@ function isSettingsRoute(): boolean {
   return window.location.hash.startsWith("#/settings");
 }
 
+/** `#/papers` is the list of papers (`""`), `#/paper/<key>` one paper; null elsewhere. */
+function parsePaperRoute(): string | null {
+  if (window.location.hash.startsWith("#/papers")) return "";
+  const m = /^#\/paper\/([A-Za-z0-9]+)/.exec(window.location.hash);
+  return m ? m[1] : null;
+}
+
 /** The book being listened to. It outlives the player page, so audio keeps going anywhere in the app. */
 export interface Session {
   book: BookDetail;
@@ -33,6 +44,7 @@ const OPEN_RETRY_MS = 2000;
 function App() {
   const [bookKey, setBookKey] = useState(parseRoute);
   const [onSettings, setOnSettings] = useState(isSettingsRoute);
+  const [paperRoute, setPaperRoute] = useState(parsePaperRoute);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -43,6 +55,7 @@ function App() {
     const onHash = () => {
       setBookKey(parseRoute());
       setOnSettings(isSettingsRoute());
+      setPaperRoute(parsePaperRoute());
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
@@ -142,8 +155,22 @@ function App() {
         onBeforePreview={() => sessionRef.current?.engine.pause()}
       />
     );
+  } else if (paperRoute === "") {
+    view = <Papers onOpen={(key) => (window.location.hash = `#/paper/${key}`)} onBack={goLibrary} />;
+  } else if (paperRoute !== null) {
+    view = (
+      <Suspense fallback={<div className="center-note">正在打开 PDF…</div>}>
+        <PaperReader key={paperRoute} paperKey={paperRoute} settings={settings} onBack={() => (window.location.hash = "#/papers")} />
+      </Suspense>
+    );
   } else if (bookKey === null) {
-    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} />;
+    view = (
+      <Library
+        onOpen={goBook}
+        onOpenSettings={() => (window.location.hash = "#/settings")}
+        onOpenPapers={() => (window.location.hash = "#/papers")}
+      />
+    );
   } else if (session?.book.key === bookKey && settings) {
     view = (
       <Player

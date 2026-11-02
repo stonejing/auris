@@ -1776,3 +1776,266 @@ kbd {
   margin-top: 4px;
   font-family: var(--serif);
 }
+
+/* ---------- papers (Zotero PDFs) ---------- */
+
+.paper-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.paper-row {
+  display: block;
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.paper-row:hover {
+  border-color: var(--accent);
+}
+
+.paper-title {
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.paper-meta {
+  margin-top: 4px;
+}
+
+.paper-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.paper-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.paper-read {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.paper-reader {
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "top top"
+    "toc reader";
+}
+
+.paper-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.paper-tools .zoom-value {
+  min-width: 48px;
+  text-align: center;
+}
+
+.page-no {
+  margin: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.marks-state {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.marks-state:empty {
+  display: none;
+}
+
+.marks-loading {
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+.marks-on {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.marks-error {
+  color: #b3261e;
+  background: color-mix(in srgb, #b3261e 12%, transparent);
+}
+
+.pdf-scroll {
+  background: var(--surface-2);
+  scroll-behavior: auto;
+}
+
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+  min-width: min-content;
+}
+
+.pdf-page {
+  position: relative;
+  flex: none;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+.pdf-page canvas {
+  display: block;
+}
+
+/* pdf.js's text layer: transparent text laid exactly over the drawn glyphs, for picking and selecting. */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.textLayer .markedContent {
+  display: contents;
+}
+
+.textLayer span[role="img"] {
+  user-select: none;
+  cursor: default;
+}
+
+.textLayer ::selection {
+  background: color-mix(in srgb, #2f7fd1 30%, transparent);
+  color: transparent;
+}
+
+.textLayer br::selection {
+  background: transparent;
+}
+
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
+/* Marks under the page's text (from PaperReader): multiplied onto the paper so the glyphs stay crisp. */
+.mark-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+
+.mk {
+  position: absolute;
+  margin: -1px -2px;
+  padding: 1px 2px;
+  box-sizing: content-box;
+  border-radius: 4px;
+}
+
+.mk-unseen {
+  background: rgb(250 214 140 / 0.75);
+}
+
+.mk-learning {
+  background: rgb(178 210 245 / 0.8);
+}
+
+.mk-note {
+  margin: -1px 0;
+  padding: 1px 0;
+  border-radius: 2px;
+  background: rgb(255 236 150 / 0.7);
+}
+
+.mk-pick {
+  background: rgb(232 160 120 / 0.85);
+  box-shadow: 0 0 0 1.5px rgb(180 83 42 / 0.55);
+}
+
+.word-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.word-head .grow {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.word-sentence {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 4px;
+  text-align: left;
+  line-height: 1.5;
+}
+
+@media (max-width: 900px) {
+  .paper-tools .page-no,
+  .paper-tools .marks-state {
+    display: none;
+  }
+}

@@ -23,6 +23,10 @@ pub struct Config {
     pub lark: LarkConfig,
     /// Happy Path, where looked-up words go for review.
     pub happypath: Option<HappyPathConfig>,
+    /// Zotero's data directory (holding `zotero.sqlite`), where papers come from.
+    pub zotero: Option<PathBuf>,
+    /// The folder in the Obsidian vault that paper notes are written to.
+    pub obsidian: Option<PathBuf>,
 }
 
 /// The id of the library from before Auris knew more than one; data saved
@@ -78,6 +82,8 @@ struct FileConfig {
     bind: Option<IpAddr>,
     port: Option<u16>,
     happypath: Option<HappyPathConfig>,
+    zotero: Option<PathBuf>,
+    obsidian: Option<PathBuf>,
 }
 
 impl FileConfig {
@@ -162,7 +168,9 @@ impl Config {
             lark.url = url;
         }
         let happypath = HappyPathConfig::from_env().or(file.happypath);
-        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath })
+        let zotero = file.zotero.or_else(crate::zotero::default_dir);
+        let obsidian = file.obsidian.filter(|p| !p.as_os_str().is_empty());
+        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath, zotero, obsidian })
     }
 }
 

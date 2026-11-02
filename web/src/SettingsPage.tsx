@@ -17,6 +17,7 @@ const SECTIONS = [
   { id: "voice", label: "朗读与声音" },
   { id: "reading", label: "阅读" },
   { id: "library", label: "书库" },
+  { id: "papers", label: "论文与笔记" },
   { id: "translate", label: "翻译" },
   { id: "happypath", label: "Happy Path" },
   { id: "lark", label: "语音服务" },
@@ -137,6 +138,13 @@ export function SettingsPage({
                 onToast={setToast}
                 onLibraries={(v) => setCfg((c) => (c ? { ...c, libraries: v.libraries } : c))}
               />
+            </Section>
+            <Section
+              id="papers"
+              title="论文与笔记"
+              desc="论文从 Zotero 读取（只读）。读论文时记的笔记和查过的词，每篇写成 Obsidian 里的一个 Markdown 文件，只改其中 Auris 的那一段。保存后立即生效。"
+            >
+              <PaperSettings cfg={cfg} save={save} />
             </Section>
             <Section id="translate" title="翻译" desc="划词翻译用 Gemini。结果缓存在本地，同一段只请求一次。保存后立即生效。">
               <TranslateSettings cfg={cfg} save={save} />
@@ -545,7 +553,7 @@ function HappyPathSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
         <input
           className="text"
           value={url}
-          placeholder="https://retroword.stonejing.com/api/v1"
+          placeholder="https://retroword.forgotway.com/api/v1"
           onChange={(e) => setUrl(e.target.value)}
           spellCheck={false}
         />
@@ -570,6 +578,38 @@ function HappyPathSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
         )}
         <TestButton what="happypath" />
         <button className="btn" disabled={!dirty} onClick={() => void submit()}>
+          保存
+        </button>
+      </div>
+    </>
+  );
+}
+
+function PaperSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
+  const [zotero, setZotero] = useState(cfg.zotero_dir);
+  const [obsidian, setObsidian] = useState(cfg.obsidian_dir);
+  const dirty = zotero !== cfg.zotero_dir || obsidian !== cfg.obsidian_dir;
+
+  const submit = () => {
+    const patch: ConfigPatch = {};
+    if (zotero !== cfg.zotero_dir) patch.zotero_dir = zotero;
+    if (obsidian !== cfg.obsidian_dir) patch.obsidian_dir = obsidian;
+    void save(patch);
+  };
+
+  return (
+    <>
+      <Row label="Zotero 数据目录" hint="放着 zotero.sqlite 和 storage 的文件夹；留空则用 Zotero 自己设置的那个">
+        <input className="text" value={zotero} placeholder="C:\Users\你\Zotero" onChange={(e) => setZotero(e.target.value)} spellCheck={false} />
+      </Row>
+      <Row label="状态">
+        <Status ok={cfg.zotero_ok} text={cfg.zotero_ok ? "已找到 Zotero 数据" : "没有找到 zotero.sqlite"} />
+      </Row>
+      <Row label="Obsidian 文件夹" hint="笔记写到 Obsidian 库里的这个文件夹；留空则不写">
+        <input className="text" value={obsidian} placeholder="D:\Obsidian\论文" onChange={(e) => setObsidian(e.target.value)} spellCheck={false} />
+      </Row>
+      <div className="set-actions">
+        <button className="btn" disabled={!dirty} onClick={submit}>
           保存
         </button>
       </div>

@@ -127,8 +127,7 @@ interface Anchor {
 
 /** Looks a word up in Happy Path (which also queues it for review) and shows the result. */
 export function LookupCard({
-  bookKey,
-  seq,
+  lookup,
   term,
   anchor,
   canExplain,
@@ -136,8 +135,8 @@ export function LookupCard({
   onKnown,
   onClose,
 }: {
-  bookKey: string;
-  seq: number;
+  /** Asks Happy Path about `term` once, when the card opens. */
+  lookup: () => Promise<HpLookup>;
   term: string;
   anchor: Anchor;
   /** Gemini is configured, for words Happy Path does not have. */
@@ -158,16 +157,18 @@ export function LookupCard({
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
+  // A card is for one word: looking it up again would record a second lookup.
+  const lookupRef = useRef(lookup);
   useEffect(() => {
     let live = true;
-    api.hpLookup({ book: bookKey, seq, term }).then(
+    lookupRef.current().then(
       (r) => live && setResult(r),
       (e: Error) => live && setError(e.message),
     );
     return () => {
       live = false;
     };
-  }, [bookKey, seq, term]);
+  }, [term]);
 
   useEffect(() => {
     const el = ref.current;

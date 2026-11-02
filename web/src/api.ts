@@ -196,6 +196,44 @@ export interface HpWord {
   meaning?: string;
 }
 
+/** A PDF in Zotero. */
+export interface Paper {
+  /** The Zotero attachment key. */
+  key: string;
+  item_key: string | null;
+  title: string;
+  authors: string[];
+  year: string | null;
+  venue: string | null;
+  collections: string[];
+  added: string;
+  /** The page last read (1-based). */
+  page: number | null;
+  read_at: string | null;
+}
+
+export interface PaperDetail extends Paper {
+  /** The Markdown file its notes go to in Obsidian; null when no folder is set. */
+  obsidian_file: string | null;
+}
+
+export interface PaperNote {
+  id: number;
+  paper: string;
+  page: number;
+  quote: string;
+  note: string;
+  created_at: string;
+}
+
+export interface PaperWord {
+  term: string;
+  page: number;
+  sentence: string;
+  meaning: string;
+  created_at: string;
+}
+
 export interface Secret {
   configured: boolean;
   /** The key's last characters, e.g. "…KaUw". */
@@ -235,6 +273,11 @@ export interface ConfigView {
   happypath: Secret;
   happypath_url: string;
   happypath_pending: number;
+  /** Zotero's data directory; empty when none was found. */
+  zotero_dir: string;
+  zotero_ok: boolean;
+  /** The Obsidian folder paper notes go to; empty when not set. */
+  obsidian_dir: string;
   lan: boolean;
   port: number;
   lan_urls: string[];
@@ -256,6 +299,10 @@ export interface ConfigPatch {
   narrator_style?: string;
   happypath_key?: string;
   happypath_url?: string;
+  /** `""` goes back to the folder Zotero itself uses. */
+  zotero_dir?: string;
+  /** `""` stops writing paper notes to Obsidian. */
+  obsidian_dir?: string;
   lan?: boolean;
   port?: number;
 }
@@ -334,7 +381,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ note }),
     }),
-  translate: (body: { text: string; context: string; book: string; seq: number }) =>
+  translate: (body: { text: string; context: string; book?: string; seq?: number }) =>
     request<Translation>("/translate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -361,6 +408,21 @@ export const api = {
     }),
   hpReview: (book: string, chapter: number) =>
     request<{ words: HpWord[] }>(`/hp/review?book=${encodeURIComponent(book)}&chapter=${chapter}`),
+  papers: () => request<Paper[]>("/papers"),
+  paper: (key: string) => request<PaperDetail>(`/papers/${key}`),
+  paperPdfUrl: (key: string) => `/api/papers/${key}/pdf`,
+  savePaperPage: (key: string, page: number) => put(`/papers/${key}/progress`, { page }),
+  paperNotes: (key: string) => request<PaperNote[]>(`/papers/${key}/notes`),
+  addPaperNote: (key: string, n: { page: number; quote: string; note: string }) => send<PaperNote>("POST", `/papers/${key}/notes`, n),
+  updatePaperNote: (id: number, note: string) => send<void>("PATCH", `/paper-notes/${id}`, { note }),
+  deletePaperNote: (id: number) => request<void>(`/paper-notes/${id}`, { method: "DELETE" }),
+  paperWords: (key: string) => request<PaperWord[]>(`/papers/${key}/words`),
+  deletePaperWord: (key: string, term: string) => request<void>(`/papers/${key}/words/${encodeURIComponent(term)}`, { method: "DELETE" }),
+  paperMarks: (key: string, text: string) => send<{ marks: Record<string, HpStatus> }>("POST", `/papers/${key}/marks`, { text }),
+  paperLookup: (key: string, body: { page: number; term: string; sentence: string }) => send<HpLookup>("POST", `/papers/${key}/lookup`, body),
+  paperKnown: (key: string, body: { page: number; term: string; sentence: string; known: boolean }) =>
+    send<HpKnown>("POST", `/papers/${key}/known`, body),
+  exportPaper: (key: string) => send<{ path: string }>("POST", `/papers/${key}/export`, {}),
   config: () => request<ConfigView>("/config"),
   saveConfig: (patch: ConfigPatch) =>
     request<ConfigView>("/config", {

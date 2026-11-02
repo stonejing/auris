@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
 mod hp;
+mod papers;
 mod pregen;
 mod settings;
 mod web;
@@ -45,6 +46,13 @@ pub struct AppState {
     happypath: std::sync::RwLock<Option<Arc<auris_core::happypath::HappyPath>>>,
     /// Word statuses per (book, chapter), briefly, to stay under Happy Path's rate limit.
     hp_marks: Mutex<HashMap<(BookKey, i64), (Instant, serde_json::Value)>>,
+    /// Zotero, where papers come from; replaced when its folder is changed in settings.
+    zotero: std::sync::RwLock<Option<Arc<auris_core::zotero::Zotero>>>,
+    papers: Mutex<Option<(Instant, Arc<Vec<auris_core::zotero::Paper>>)>>,
+    /// Word statuses per paper, like `hp_marks`.
+    paper_marks: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+    /// The Obsidian folder paper notes are written to.
+    obsidian: std::sync::RwLock<Option<std::path::PathBuf>>,
 }
 
 type S = State<Arc<AppState>>;
@@ -56,6 +64,8 @@ impl AppState {
         let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.lark.clone())?;
         let gemini = std::sync::RwLock::new(cfg.gemini.clone().map(|g| Arc::new(Gemini::new(g))));
         let happypath = cfg.happypath.clone().map(|c| Arc::new(auris_core::happypath::HappyPath::new(c)));
+        let zotero = cfg.zotero.clone().map(|dir| Arc::new(auris_core::zotero::Zotero::new(dir, &cfg.cache_dir)));
+        let obsidian = std::sync::RwLock::new(cfg.obsidian.clone());
         Ok(Arc::new(Self {
             cfg,
             libs,
@@ -68,6 +78,10 @@ impl AppState {
             pregen_wake: tokio::sync::Notify::new(),
             happypath: std::sync::RwLock::new(happypath),
             hp_marks: Mutex::default(),
+            zotero: std::sync::RwLock::new(zotero),
+            papers: Mutex::new(None),
+            paper_marks: Mutex::default(),
+            obsidian,
         }))
     }
 
@@ -193,6 +207,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/hp/marks", post(hp::marks))
         .route("/hp/known", post(hp::known))
         .route("/hp/review", get(hp::review))
+        .route("/papers", get(papers::list))
+        .route("/papers/{key}", get(papers::detail))
+        .route("/papers/{key}/pdf", get(papers::pdf))
+        .route("/papers/{key}/progress", put(papers::put_progress))
+        .route("/papers/{key}/notes", get(papers::notes).post(papers::add_note))
+        .route("/papers/{key}/words", get(papers::words))
+        .route("/papers/{key}/words/{term}", delete(papers::delete_word))
+        .route("/papers/{key}/marks", post(papers::marks))
+        .route("/papers/{key}/lookup", post(papers::lookup))
+        .route("/papers/{key}/known", post(papers::known))
+        .route("/papers/{key}/export", post(papers::export))
+        .route("/paper-notes/{id}", patch(papers::update_note).delete(papers::delete_note))
         .with_state(state);
     Router::new()
         .nest("/api", api)

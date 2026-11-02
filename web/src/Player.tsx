@@ -643,8 +643,7 @@ export function Player({
 
       {lookingUp?.word && (
         <LookupCard
-          bookKey={book.key}
-          seq={lookingUp.seq}
+          lookup={() => api.hpLookup({ book: book.key, seq: lookingUp.seq, term: lookingUp.word! })}
           term={lookingUp.word}
           anchor={lookingUp}
           canExplain={settings.translate}
@@ -901,13 +900,13 @@ function ActionMenu({
   );
 }
 
-function NoteEditor({
+export function NoteEditor({
   editing,
   onSave,
   onDelete,
   onClose,
 }: {
-  editing: Editing;
+  editing: { quote: string; note?: { note: string }; draft?: string };
   onSave: (text: string) => void;
   onDelete?: () => void;
   onClose: () => void;
@@ -947,13 +946,13 @@ function NoteEditor({
   );
 }
 
-function TranslationCard({
+export function TranslationCard({
   t,
   onClose,
   onCopy,
   onSaveNote,
 }: {
-  t: Translating;
+  t: { popup: { text: string; x: number; top: number; bottom: number }; result: Translation | null; error: string | null };
   onClose: () => void;
   onCopy: (text: string) => void;
   onSaveNote: (draft: string) => void;

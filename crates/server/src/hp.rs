@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, ApiResult, AppState, S};
 
-fn client(s: &AppState) -> Result<Arc<HappyPath>, ApiError> {
+pub(crate) fn client(s: &AppState) -> Result<Arc<HappyPath>, ApiError> {
     s.happypath
         .read()
         .unwrap()
@@ -35,7 +35,7 @@ fn hp_language(lang: Lang) -> Option<&'static str> {
     }
 }
 
-fn hp_error(e: anyhow::Error) -> ApiError {
+pub(crate) fn hp_error(e: anyhow::Error) -> ApiError {
     let status = match e.downcast_ref::<happypath::HpError>() {
         Some(hp) if hp.status == 401 || hp.status == 403 => StatusCode::UNAUTHORIZED,
         Some(hp) if hp.status == 429 => StatusCode::TOO_MANY_REQUESTS,
@@ -132,37 +132,38 @@ pub async fn known(State(s): S, Json(b): Json<KnownBody>) -> ApiResult<Value> {
     let language = hp_language(seg.lang).ok_or_else(|| ApiError::unprocessable("Happy Path 目前只接英文和日文"))?;
     let book = s.book(&b.book)?;
     let reference = happypath::sentence_ref(&b.book, seg.chapter, b.seq);
-    // Happy Path may not know the word as written ("devising") but know its
-    // base form ("devise"), which is what made it underlined; try those next.
-    let lower = term.to_lowercase();
-    let mut candidates = vec![term.to_string()];
-    if language == "en" {
-        candidates.extend(happypath::base_forms(&lower));
-    }
-    let mut result = None;
-    for candidate in &candidates {
-        let req = LookupRequest {
-            language,
-            term: candidate,
-            context: &seg.raw,
-            title: &book.title,
-            reference: &reference,
-            topics: &[],
-            record: false,
-        };
-        match hp.mark_known(&req, b.known).await {
-            Ok(v) => {
-                result = Some(v);
-                break;
-            }
-            Err(e) if e.downcast_ref::<happypath::HpError>().is_some_and(|hp| hp.status == 404) => continue,
-            Err(e) => return Err(hp_error(e)),
-        }
-    }
+    let result = known_any(&hp, language, term, &seg.raw, &book.title, &reference, b.known).await?;
     let result = result.ok_or_else(|| ApiError::unprocessable("Happy Path 词库里没有这个词"))?;
     // The word may be marked in any chapter of the book.
     s.hp_marks.lock().unwrap().retain(|(book, _), _| *book != b.book);
     Ok(Json(result))
+}
+
+/// Marks `term` known (or takes that back). Happy Path may not know the word
+/// as written ("devising") but know its base form ("devise"), which is what
+/// made it underlined; those are tried next. `None` when it knows none of them.
+pub(crate) async fn known_any(
+    hp: &HappyPath,
+    language: &str,
+    term: &str,
+    context: &str,
+    title: &str,
+    reference: &str,
+    known: bool,
+) -> Result<Option<Value>, ApiError> {
+    let mut candidates = vec![term.to_string()];
+    if language == "en" {
+        candidates.extend(happypath::base_forms(&term.to_lowercase()));
+    }
+    for candidate in &candidates {
+        let req = LookupRequest { language, term: candidate, context, title, reference, topics: &[], record: false };
+        match hp.mark_known(&req, known).await {
+            Ok(v) => return Ok(Some(v)),
+            Err(e) if e.downcast_ref::<happypath::HpError>().is_some_and(|hp| hp.status == 404) => continue,
+            Err(e) => return Err(hp_error(e)),
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]
@@ -192,6 +193,14 @@ pub async fn marks(State(s): S, Json(b): Json<MarksBody>) -> ApiResult<MarksView
     }
     let segments = s.store.lock().unwrap().chapter(&b.book, b.chapter)?;
     let terms = happypath::english_terms(segments.iter().filter(|g| g.lang == Lang::En && g.kind != BlockKind::Image).map(|g| g.raw.as_str()));
+    let marks = marks_for_terms(&hp, terms).await?;
+    s.hp_marks.lock().unwrap().insert(cache_key, (Instant::now(), Value::Object(marks.clone())));
+    Ok(Json(MarksView { marks }))
+}
+
+/// Lowercase word → mark (unseen, new, learning), for those of `terms` worth
+/// marking; see [`happypath::mark_for`]. Records nothing in Happy Path.
+pub(crate) async fn marks_for_terms(hp: &HappyPath, terms: Vec<String>) -> Result<serde_json::Map<String, Value>, ApiError> {
     // Each word together with its likely base forms, asked about all at once.
     let forms: Vec<(String, Vec<String>)> = terms.into_iter().map(|t| {
         let base = happypath::base_forms(&t);
@@ -227,8 +236,7 @@ pub async fn marks(State(s): S, Json(b): Json<MarksBody>) -> ApiResult<MarksView
             marks.insert(t.clone(), json!(mark));
         }
     }
-    s.hp_marks.lock().unwrap().insert(cache_key, (Instant::now(), Value::Object(marks.clone())));
-    Ok(Json(MarksView { marks }))
+    Ok(marks)
 }
 
 #[derive(Deserialize)]

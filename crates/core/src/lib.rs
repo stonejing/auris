@@ -5,6 +5,8 @@ pub mod epub;
 pub mod furigana;
 pub mod happypath;
 pub mod import;
+pub mod obsidian;
 pub mod store;
 pub mod translate;
 pub mod tts;
+pub mod zotero;

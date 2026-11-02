@@ -118,7 +118,15 @@ function loadPrefs(): Prefs {
 
 const LOAD_RETRY_MS = 2000;
 
-export function Library({ onOpen, onOpenSettings }: { onOpen: (key: string) => void; onOpenSettings: () => void }) {
+export function Library({
+  onOpen,
+  onOpenSettings,
+  onOpenPapers,
+}: {
+  onOpen: (key: string) => void;
+  onOpenSettings: () => void;
+  onOpenPapers: () => void;
+}) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const [libs, setLibs] = useState<LibraryInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -222,6 +230,7 @@ export function Library({ onOpen, onOpenSettings }: { onOpen: (key: string) => v
           setDrawer(false);
         }}
         onSettings={onOpenSettings}
+        onPapers={onOpenPapers}
       />
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
@@ -344,12 +353,14 @@ function Sidebar({
   shelf,
   onSelect,
   onSettings,
+  onPapers,
 }: {
   books: Book[];
   libs: LibraryInfo[];
   shelf: Shelf;
   onSelect: (s: Shelf) => void;
   onSettings: () => void;
+  onPapers: () => void;
 }) {
   const counts = useMemo(() => {
     const c = (pred: (b: Book) => boolean) => books.filter(pred).length;
@@ -380,6 +391,13 @@ function Sidebar({
       <div className="side-scroll">
         <div className="side-group">
           {SHELVES.map((s) => item(`shelf:${s.key}`, s.label, counts.shelf[s.key]))}
+        </div>
+        <div className="side-group">
+          <div className="side-head">阅读</div>
+          <button className="side-item" onClick={onPapers}>
+            <span className="side-label">论文（Zotero）</span>
+            <Icon name="chevron" />
+          </button>
         </div>
         {libs.length > 1 && (
           <div className="side-group">

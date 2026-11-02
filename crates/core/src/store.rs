@@ -66,6 +66,27 @@ pub struct Note {
     pub created_at: String,
 }
 
+/// A note on a passage of a paper (a Zotero PDF), by page.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaperNote {
+    pub id: i64,
+    pub paper: String,
+    pub page: i64,
+    pub quote: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+/// A word looked up in a paper, with the sentence it was in; the latest lookup wins.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaperWord {
+    pub term: String,
+    pub page: i64,
+    pub sentence: String,
+    pub meaning: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -121,6 +142,15 @@ CREATE TABLE IF NOT EXISTS pregen(
   lib TEXT NOT NULL, book INTEGER NOT NULL, added_at TEXT NOT NULL, done_at TEXT, PRIMARY KEY(lib, book));
 CREATE TABLE IF NOT EXISTS book_rates(
   lib TEXT NOT NULL, book INTEGER NOT NULL, rate REAL NOT NULL, PRIMARY KEY(lib, book));
+CREATE TABLE IF NOT EXISTS paper_progress(
+  paper TEXT PRIMARY KEY, page INTEGER NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS paper_notes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, paper TEXT NOT NULL, page INTEGER NOT NULL,
+  quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS paper_notes_paper ON paper_notes(paper, page);
+CREATE TABLE IF NOT EXISTS paper_words(
+  paper TEXT NOT NULL, term TEXT NOT NULL, page INTEGER NOT NULL, sentence TEXT NOT NULL,
+  meaning TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(paper, term)) WITHOUT ROWID;
 ";
 
 /// `PRAGMA user_version` once books are keyed by library.
@@ -500,6 +530,75 @@ impl Store {
 
     pub fn delete_note(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM notes WHERE id = ?1", [id])? > 0)
+    }
+
+    /// Paper key → the page last read.
+    pub fn paper_progress(&self) -> Result<std::collections::HashMap<String, (i64, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT paper, page, updated_at FROM paper_progress")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_paper_progress(&self, paper: &str, page: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO paper_progress (paper, page, updated_at) VALUES (?1, ?2, ?3)",
+            params![paper, page, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn paper_notes(&self, paper: &str) -> Result<Vec<PaperNote>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, page, quote, note, created_at FROM paper_notes WHERE paper = ?1 ORDER BY page, id",
+        )?;
+        let rows = stmt.query_map([paper], |r| {
+            Ok(PaperNote { id: r.get(0)?, paper: paper.into(), page: r.get(1)?, quote: r.get(2)?, note: r.get(3)?, created_at: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_paper_note(&self, paper: &str, page: i64, quote: &str, note: &str) -> Result<PaperNote> {
+        let created_at = now();
+        self.conn.execute(
+            "INSERT INTO paper_notes (paper, page, quote, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![paper, page, quote, note, created_at],
+        )?;
+        Ok(PaperNote { id: self.conn.last_insert_rowid(), paper: paper.into(), page, quote: quote.into(), note: note.into(), created_at })
+    }
+
+    /// The paper the note belongs to, if the note exists.
+    pub fn paper_of_note(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT paper FROM paper_notes WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    pub fn update_paper_note(&self, id: i64, note: &str) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE paper_notes SET note = ?2 WHERE id = ?1", params![id, note])? > 0)
+    }
+
+    pub fn delete_paper_note(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM paper_notes WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn paper_words(&self, paper: &str) -> Result<Vec<PaperWord>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT term, page, sentence, meaning, created_at FROM paper_words WHERE paper = ?1 ORDER BY page, created_at",
+        )?;
+        let rows = stmt.query_map([paper], |r| {
+            Ok(PaperWord { term: r.get(0)?, page: r.get(1)?, sentence: r.get(2)?, meaning: r.get(3)?, created_at: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_paper_word(&self, paper: &str, term: &str, page: i64, sentence: &str, meaning: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO paper_words (paper, term, page, sentence, meaning, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![paper, term, page, sentence, meaning, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_paper_word(&self, paper: &str, term: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM paper_words WHERE paper = ?1 AND term = ?2", params![paper, term])? > 0)
     }
 
     /// A cached translation (JSON as returned to the client), keyed by [`crate::translate::cache_key`].
