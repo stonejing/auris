@@ -22,6 +22,12 @@ final class Reader {
     private(set) var chapters: [Int: ChapterText] = [:]
     private(set) var cover: UIImage?
 
+    /// The sleep timer, if one is set.
+    private(set) var sleep: SleepTimer?
+    /// When a timed sleep timer stops reading.
+    private(set) var sleepEnds: Date?
+    private var sleepTask: Task<Void, Never>?
+
     private var client: CloudClient?
     private let player = AVQueuePlayer()
     /// The sentence each queued item reads.
@@ -196,6 +202,43 @@ final class Reader {
         if let client, let key = book?.key { Task { try? await client.saveRate(key, rate: r) } }
     }
 
+    // MARK: Sleep timer
+
+    /// Sets (or with nil, cancels) the sleep timer. A timed one fades the
+    /// voice out over its last seconds instead of cutting it off mid-word.
+    func setSleep(_ timer: SleepTimer?) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleep = timer
+        sleepEnds = nil
+        player.volume = 1
+        guard case .minutes(let m) = timer else { return }
+        let end = Date().addingTimeInterval(TimeInterval(m * 60))
+        sleepEnds = end
+        sleepTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let left = end.timeIntervalSinceNow
+                guard let self else { return }
+                if left <= 0 {
+                    self.fallAsleep()
+                    return
+                }
+                if left < Self.sleepFade { self.player.volume = Float(max(0.05, left / Self.sleepFade)) }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private static let sleepFade: TimeInterval = 10
+
+    private func fallAsleep() {
+        pause()
+        player.volume = 1
+        sleepTask = nil
+        sleep = nil
+        sleepEnds = nil
+    }
+
     /// Stops and forgets the queue; the book stays open.
     func stop() {
         if playing { saveProgress(force: true) }
@@ -297,6 +340,11 @@ final class Reader {
         let chapterBefore = chapter?.idx
         seq = s
         if let i = queued.firstIndex(of: s) { queued.removeFirst(i) }
+        // "At the end of this chapter": the next one has just begun.
+        if sleep == .endOfChapter, chapterBefore != nil, chapter?.idx != chapterBefore {
+            fallAsleep()
+            return
+        }
         saveProgress(force: false)
         if chapter?.idx != chapterBefore { updateNowPlaying() }
         if let idx = chapter?.idx { Task { _ = await chapterText(idx) } }
@@ -411,6 +459,22 @@ final class Reader {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+/// When to stop reading by itself.
+enum SleepTimer: Equatable, Hashable {
+    case minutes(Int)
+    /// When the chapter being read is over.
+    case endOfChapter
+
+    static let choices: [SleepTimer] = [.minutes(15), .minutes(30), .minutes(45), .minutes(60), .minutes(90), .endOfChapter]
+
+    var label: String {
+        switch self {
+        case .minutes(let m): return m < 60 || m % 60 != 0 ? "\(m) 分钟" : "\(m / 60) 小时"
+        case .endOfChapter: return "本章结束时"
+        }
     }
 }
 

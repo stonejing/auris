@@ -90,6 +90,7 @@ struct LibraryView: View {
                 if DebugLaunch.play {
                     await reader.open(first.key, client: client)
                     reader.play()
+                    if let m = DebugLaunch.env["AURIS_TEST_SLEEP"].flatMap(Int.init) { reader.setSleep(.minutes(m)) }
                 }
             }
             #endif

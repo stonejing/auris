@@ -28,6 +28,9 @@ struct PlayerView: View {
         }
         .navigationTitle(open ? (reader.chapter?.title ?? book.title) : book.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { TextSizeMenu() }
+        }
         .task(id: book.key) { await reader.open(book.key, client: client) }
         .sheet(isPresented: $showChapters) {
             ChapterList { seq in
@@ -96,25 +99,73 @@ struct ChapterTextView: View {
     }
 }
 
+/// The reading text's size, chosen in the player's "Aa" menu and kept on this device.
+enum TextSize: Int, CaseIterable, Identifiable {
+    case small = 16, medium = 18, large = 21, larger = 24
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .small: return "小"
+        case .medium: return "中"
+        case .large: return "大"
+        case .larger: return "特大"
+        }
+    }
+
+    static let key = "readerTextSize"
+}
+
+struct TextSizeMenu: View {
+    @AppStorage(TextSize.key) private var size = TextSize.medium.rawValue
+
+    var body: some View {
+        Menu {
+            Picker("字号", selection: $size) {
+                ForEach(TextSize.allCases) { Text($0.label).tag($0.rawValue) }
+            }
+        } label: {
+            Image(systemName: "textformat.size")
+        }
+    }
+}
+
 struct ParaView: View {
     let para: Para
     let current: Int
+    @AppStorage(TextSize.key) private var size = TextSize.medium.rawValue
 
+    // The system font: PingFang for Chinese, with its own full-width punctuation.
+    // (A "serif" design only changes the Latin letters and leaves brackets and
+    // quotes half-width next to sans-serif Chinese.)
     var body: some View {
         switch para.kind {
         case "image":
             Label("插图", systemImage: "photo").font(.footnote).foregroundStyle(.secondary)
         case "heading":
-            Text(attributed).font(.title3.weight(.semibold))
+            Text(attributed).font(.system(size: CGFloat(size) * 1.2, weight: .semibold)).lineSpacing(CGFloat(size) * 0.3)
         default:
-            Text(attributed).font(.system(.body, design: .serif)).lineSpacing(6)
+            Text(attributed).font(.system(size: CGFloat(size))).lineSpacing(CGFloat(size) * 0.55).kerning(0.3)
         }
+    }
+
+    /// ASCII brackets touching Chinese (`从利益 (也包括…) 的`) shown full-width, as
+    /// Chinese typesetting has them; the spaces around them go too.
+    private static let openBracket = try! NSRegularExpression(pattern: #"\s?\((?=\p{Han})"#)
+    private static let closeBracket = try! NSRegularExpression(pattern: #"(?<=\p{Han})\)\s?"#)
+
+    static func widenBrackets(_ text: String) -> String {
+        guard text.contains("(") || text.contains(")") else { return text }
+        var s = text
+        s = openBracket.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "（")
+        s = closeBracket.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "）")
+        return s
     }
 
     private var attributed: AttributedString {
         var out = AttributedString()
         for s in para.sentences {
-            var part = AttributedString(s.text)
+            var part = AttributedString(Self.widenBrackets(s.text))
             if s.seq == current {
                 part.backgroundColor = Color("Accent").opacity(0.18)
                 part.foregroundColor = Color("Accent")
@@ -142,6 +193,8 @@ struct ControlsView: View {
                 HStack {
                     Text("\(reader.seq + 1) / \(total)")
                     Spacer()
+                    SleepCountdown()
+                    Spacer()
                     Text("\(Int((Double(reader.seq + 1) / Double(total) * 100).rounded()))%")
                 }
                 .font(.caption2.monospacedDigit())
@@ -149,6 +202,8 @@ struct ControlsView: View {
             }
             HStack {
                 Button { showChapters = true } label: { Image(systemName: "list.bullet") }
+                Spacer()
+                SleepMenu()
                 Spacer()
                 Button { follow = true; reader.previous() } label: { Image(systemName: "backward.end.fill") }
                 Spacer()
@@ -177,6 +232,46 @@ struct ControlsView: View {
     }
 
     private func rateText(_ r: Double) -> String { String(format: "%.1f×", r) }
+}
+
+/// The moon button: stop reading after a while, or at the end of the chapter.
+struct SleepMenu: View {
+    @Environment(Reader.self) private var reader
+
+    var body: some View {
+        Menu {
+            ForEach(SleepTimer.choices, id: \.self) { t in
+                Button {
+                    reader.setSleep(t)
+                } label: {
+                    if reader.sleep == t { Label(t.label, systemImage: "checkmark") } else { Text(t.label) }
+                }
+            }
+            if reader.sleep != nil {
+                Divider()
+                Button("关闭定时", role: .destructive) { reader.setSleep(nil) }
+            }
+        } label: {
+            Image(systemName: reader.sleep == nil ? "moon.zzz" : "moon.zzz.fill")
+        }
+    }
+}
+
+/// How long the sleep timer has left, under the progress bar.
+struct SleepCountdown: View {
+    @Environment(Reader.self) private var reader
+
+    var body: some View {
+        if let end = reader.sleepEnds {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let left = max(0, Int(end.timeIntervalSince(context.date).rounded(.up)))
+                Label(String(format: "%d:%02d", left / 60, left % 60), systemImage: "moon.fill")
+                    .foregroundStyle(Color("Accent"))
+            }
+        } else if reader.sleep == .endOfChapter {
+            Label("本章结束时停止", systemImage: "moon.fill").foregroundStyle(Color("Accent"))
+        }
+    }
 }
 
 struct ChapterList: View {
