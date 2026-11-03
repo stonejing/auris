@@ -13,9 +13,17 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 fn main() {
     let cfg = Config::from_env().expect("Auris configuration");
     let port = cfg.port;
+    // `AURIS_DEV_URL` points the window at the Vite dev server instead, for hot
+    // reload while developing (see dev.ps1 -Desktop); `cargo watch` runs the
+    // server then. Starting one here too, in a moment while it is restarting,
+    // would leave this build answering long after the code changed.
+    let dev_url = std::env::var("AURIS_DEV_URL").ok();
     // If the port is taken, another Auris (or `auris-serve`) is already running:
     // just open a window on it.
-    let listener = TcpListener::bind(SocketAddr::new(cfg.bind, port)).ok();
+    let listener = match dev_url {
+        Some(_) => None,
+        None => TcpListener::bind(SocketAddr::new(cfg.bind, port)).ok(),
+    };
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -33,11 +41,7 @@ fn main() {
                     }
                 });
             }
-            // `AURIS_DEV_URL` points the window at the Vite dev server instead,
-            // for hot reload while developing (see dev.ps1 -Desktop).
-            let url = std::env::var("AURIS_DEV_URL")
-                .unwrap_or_else(|_| format!("http://127.0.0.1:{port}/"))
-                .parse()?;
+            let url = dev_url.unwrap_or_else(|| format!("http://127.0.0.1:{port}/")).parse()?;
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Auris")
                 .inner_size(1200.0, 820.0)
