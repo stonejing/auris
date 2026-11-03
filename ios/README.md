@@ -21,7 +21,7 @@ xcodegen generate
 open Auris.xcodeproj
 ```
 
-Once, in Xcode → Settings → Accounts, sign in with the Apple ID of team `68F9G4BC47` (a free
+Once, in Xcode → Settings → Accounts, sign in with the Apple ID of team `V2MY77995T` (a free
 Personal Team: an install lasts 7 days). Then, with the iPhone connected and unlocked, either Run in
 Xcode or, in Terminal on the Mac:
 

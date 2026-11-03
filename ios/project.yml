@@ -26,6 +26,8 @@ targets:
         # Keeps reading with the screen locked.
         UIBackgroundModes: [audio]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Portrait only on the iPhone; that needs opting out of iPad split view.
+        UIRequiresFullScreen: true
         UISupportedInterfaceOrientations~ipad:
           [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSAppTransportSecurity:
@@ -35,7 +37,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.forgotway.auris
         # "jing stone (Personal Team)": a free team, so an install lasts 7 days.
-        DEVELOPMENT_TEAM: 68F9G4BC47
+        DEVELOPMENT_TEAM: V2MY77995T
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
