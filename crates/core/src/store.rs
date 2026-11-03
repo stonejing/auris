@@ -148,6 +148,13 @@ CREATE TABLE IF NOT EXISTS paper_notes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, paper TEXT NOT NULL, page INTEGER NOT NULL,
   quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS paper_notes_paper ON paper_notes(paper, page);
+CREATE TABLE IF NOT EXISTS sync_dirty(
+  kind TEXT NOT NULL, lib TEXT NOT NULL, book INTEGER NOT NULL, ref TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY(kind, lib, book, ref)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_books(
+  lib TEXT NOT NULL, book INTEGER NOT NULL, rev TEXT NOT NULL DEFAULT '', wanted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(lib, book));
 CREATE TABLE IF NOT EXISTS paper_words(
   paper TEXT NOT NULL, term TEXT NOT NULL, page INTEGER NOT NULL, sentence TEXT NOT NULL,
   meaning TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(paper, term)) WITHOUT ROWID;
@@ -258,6 +265,18 @@ impl Store {
             conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chapters') WHERE name = 'level')", [], |r| r.get(0))?;
         if !has_level {
             conn.execute_batch("ALTER TABLE chapters ADD COLUMN level INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Added with syncing: a note's name on every device. Notes from before get
+        // one now, and are marked for the next push.
+        let has_uid: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name = 'uid')", [], |r| r.get(0))?;
+        if !has_uid {
+            conn.execute_batch(
+                "ALTER TABLE notes ADD COLUMN uid TEXT;
+                 UPDATE notes SET uid = lower(hex(randomblob(16)));
+                 CREATE UNIQUE INDEX notes_uid ON notes(uid);
+                 INSERT OR IGNORE INTO sync_dirty SELECT 'note', lib, book, uid, created_at FROM notes;",
+            )?;
         }
         conn.pragma_update(None, "user_version", VERSION)?;
         Ok(Self { conn })
@@ -479,9 +498,15 @@ impl Store {
     }
 
     pub fn set_progress(&self, book: &BookKey, seq: i64) -> Result<()> {
+        let at = now();
+        self.write_progress(book, seq, &at)?;
+        self.mark(Dirty::Progress, book, "", &at)
+    }
+
+    fn write_progress(&self, book: &BookKey, seq: i64, at: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO progress VALUES (?1, ?2, ?3, ?4) ON CONFLICT(lib, book) DO UPDATE SET seq = ?3, updated_at = ?4",
-            params![book.lib, book.id, seq, now()],
+            params![book.lib, book.id, seq, at],
         )?;
         Ok(())
     }
@@ -495,6 +520,11 @@ impl Store {
     }
 
     pub fn set_book_rate(&self, book: &BookKey, rate: Option<f64>) -> Result<()> {
+        self.write_book_rate(book, rate)?;
+        self.mark(Dirty::Rate, book, "", &now())
+    }
+
+    fn write_book_rate(&self, book: &BookKey, rate: Option<f64>) -> Result<()> {
         match rate {
             Some(rate) => self.conn.execute(
                 "INSERT INTO book_rates VALUES (?1, ?2, ?3) ON CONFLICT(lib, book) DO UPDATE SET rate = ?3",
@@ -517,19 +547,40 @@ impl Store {
 
     pub fn add_note(&self, book: &BookKey, seq: i64, quote: &str, note: &str) -> Result<Note> {
         let created_at = now();
+        let uid: String = self.conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
         self.conn.execute(
-            "INSERT INTO notes (lib, book, seq, quote, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![book.lib, book.id, seq, quote, note, created_at],
+            "INSERT INTO notes (lib, book, seq, quote, note, created_at, uid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![book.lib, book.id, seq, quote, note, created_at, uid],
         )?;
-        Ok(Note { id: self.conn.last_insert_rowid(), book: book.clone(), seq, quote: quote.into(), note: note.into(), created_at })
+        let id = self.conn.last_insert_rowid();
+        self.mark(Dirty::Note, book, &uid, &created_at)?;
+        Ok(Note { id, book: book.clone(), seq, quote: quote.into(), note: note.into(), created_at })
+    }
+
+    /// The note's book and uid, for marking it changed.
+    fn note_ref(&self, id: i64) -> Result<Option<(BookKey, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT lib, book, uid FROM notes WHERE id = ?1", [id], |r| {
+                Ok((BookKey::new(r.get::<_, String>(0)?, r.get(1)?), r.get(2)?))
+            })
+            .optional()?)
     }
 
     pub fn update_note(&self, id: i64, note: &str) -> Result<bool> {
-        Ok(self.conn.execute("UPDATE notes SET note = ?2 WHERE id = ?1", params![id, note])? > 0)
+        let Some((book, uid)) = self.note_ref(id)? else { return Ok(false) };
+        self.conn.execute("UPDATE notes SET note = ?2 WHERE id = ?1", params![id, note])?;
+        self.mark(Dirty::Note, &book, &uid, &now())?;
+        Ok(true)
     }
 
+    /// Gone for good here; the mark tells the other devices (a note that is
+    /// missing when pushed is pushed as deleted).
     pub fn delete_note(&self, id: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM notes WHERE id = ?1", [id])? > 0)
+        let Some((book, uid)) = self.note_ref(id)? else { return Ok(false) };
+        self.conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        self.mark(Dirty::Note, &book, &uid, &now())?;
+        Ok(true)
     }
 
     /// Paper key → the page last read.
@@ -622,12 +673,264 @@ impl Store {
     }
 
     pub fn set_settings(&self, s: &Settings) -> Result<()> {
+        self.write_settings(s)?;
+        self.mark(Dirty::Settings, &no_book(), "", &now())
+    }
+
+    fn write_settings(&self, s: &Settings) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO settings VALUES ('settings', ?1)",
             [serde_json::to_string(s)?],
         )?;
         Ok(())
     }
+
+    // --- Syncing (crates/server/src/sync.rs) ---
+    //
+    // A change made here marks what changed (`sync_dirty`); the next push sends
+    // its current state and clears the mark. Changes from other devices are
+    // written with the `apply_*` functions, which leave no mark and lose to a
+    // mark newer than they are.
+
+    fn mark(&self, kind: Dirty, book: &BookKey, reference: &str, at: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_dirty VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kind.as_str(), book.lib, book.id, reference, at],
+        )?;
+        Ok(())
+    }
+
+    /// Everything changed here since the last push, oldest first.
+    pub fn dirty(&self) -> Result<Vec<DirtyMark>> {
+        let mut stmt = self.conn.prepare_cached("SELECT kind, lib, book, ref, at FROM sync_dirty ORDER BY at")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, BookKey::new(r.get::<_, String>(1)?, r.get(2)?), r.get::<_, String>(3)?, r.get(4)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kind, book, reference, at) = row?;
+            if let Some(kind) = Dirty::parse(&kind) {
+                out.push(DirtyMark { kind, book, reference, at });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clears a mark once pushed, unless it changed again meanwhile.
+    pub fn clear_dirty(&self, m: &DirtyMark) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM sync_dirty WHERE kind = ?1 AND lib = ?2 AND book = ?3 AND ref = ?4 AND at = ?5",
+            params![m.kind.as_str(), m.book.lib, m.book.id, m.reference, m.at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a change from elsewhere made at `at` beats what is here: there
+    /// is no unpushed change here, or it is older.
+    fn remote_wins(&self, kind: Dirty, book: &BookKey, reference: &str, at: &str) -> Result<bool> {
+        let mine: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT at FROM sync_dirty WHERE kind = ?1 AND lib = ?2 AND book = ?3 AND ref = ?4",
+                params![kind.as_str(), book.lib, book.id, reference],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(mine.is_none_or(|mine| at > mine.as_str()))
+    }
+
+    pub fn sync_value(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM sync_kv WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_sync_value(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO sync_kv VALUES (?1, ?2)", params![key, value])?;
+        Ok(())
+    }
+
+    /// The reading position as stored, with when it was set: `(seq, at)`.
+    pub fn raw_progress(&self, book: &BookKey) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT seq, updated_at FROM progress WHERE lib = ?1 AND book = ?2", params![book.lib, book.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// A position listened to on another device; kept only if it is newer.
+    pub fn apply_progress(&self, book: &BookKey, seq: i64, at: &str) -> Result<bool> {
+        if !self.remote_wins(Dirty::Progress, book, "", at)?
+            || self.raw_progress(book)?.is_some_and(|(_, mine)| mine.as_str() >= at)
+        {
+            return Ok(false);
+        }
+        self.write_progress(book, seq, at)?;
+        Ok(true)
+    }
+
+    pub fn apply_book_rate(&self, book: &BookKey, rate: Option<f64>, at: &str) -> Result<bool> {
+        if !self.remote_wins(Dirty::Rate, book, "", at)? {
+            return Ok(false);
+        }
+        self.write_book_rate(book, rate)?;
+        Ok(true)
+    }
+
+    pub fn apply_settings(&self, s: &Settings, at: &str) -> Result<bool> {
+        if !self.remote_wins(Dirty::Settings, &no_book(), "", at)? {
+            return Ok(false);
+        }
+        self.write_settings(s)?;
+        Ok(true)
+    }
+
+    pub fn note_by_uid(&self, uid: &str) -> Result<Option<Note>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, lib, book, seq, quote, note, created_at FROM notes WHERE uid = ?1", [uid], |r| {
+                Ok(Note {
+                    id: r.get(0)?,
+                    book: BookKey::new(r.get::<_, String>(1)?, r.get(2)?),
+                    seq: r.get(3)?,
+                    quote: r.get(4)?,
+                    note: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Writes (or, deleted, removes) a note made or changed on another device.
+    pub fn apply_note(&self, book: &BookKey, uid: &str, n: &RemoteNote) -> Result<bool> {
+        if !self.remote_wins(Dirty::Note, book, uid, &n.at)? {
+            return Ok(false);
+        }
+        if n.deleted {
+            self.conn.execute("DELETE FROM notes WHERE uid = ?1", [uid])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO notes (lib, book, seq, quote, note, created_at, uid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(uid) DO UPDATE SET seq = ?3, quote = ?4, note = ?5",
+                params![book.lib, book.id, n.seq, n.quote, n.note, n.created_at, uid],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Every sentence of a book, in order.
+    pub fn segments(&self, book: &BookKey) -> Result<Vec<Segment>> {
+        self.segments_where("lib = ?1 AND book = ?2 ORDER BY seq", params![book.lib, book.id])
+    }
+
+    /// The sentence nearest `near` whose text is `raw`: a place found again in
+    /// text that was cleaned differently.
+    pub fn find_sentence(&self, book: &BookKey, raw: &str, near: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq FROM segments WHERE lib = ?1 AND book = ?2 AND raw = ?3 ORDER BY abs(seq - ?4) LIMIT 1",
+                params![book.lib, book.id, raw, near],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every book that was put on the cloud shelf by hand or published:
+    /// `(book, rev last published or "", put there by hand)`.
+    pub fn sync_books(&self) -> Result<Vec<(BookKey, String, bool)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT lib, book, rev, wanted FROM sync_books")?;
+        let rows = stmt.query_map([], |r| Ok((BookKey::new(r.get::<_, String>(0)?, r.get(1)?), r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_cloud_wanted(&self, book: &BookKey, wanted: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_books (lib, book, wanted) VALUES (?1, ?2, ?3) ON CONFLICT(lib, book) DO UPDATE SET wanted = ?3",
+            params![book.lib, book.id, wanted],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_published_rev(&self, book: &BookKey, rev: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_books (lib, book, rev) VALUES (?1, ?2, ?3) ON CONFLICT(lib, book) DO UPDATE SET rev = ?3",
+            params![book.lib, book.id, rev],
+        )?;
+        Ok(())
+    }
+}
+
+/// A name for this exact text of a book: the same sentences give the same rev
+/// on every device, and any change in them gives another.
+pub fn text_rev(segments: &[Segment]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for s in segments {
+        h.update(format!("{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}\u{2}", s.chapter, s.para, s.kind, s.lang.code(), s.raw, s.tts));
+    }
+    hex::encode(&h.finalize()[..8])
+}
+
+/// The current time as the store writes it (RFC 3339, UTC, whole seconds).
+pub fn timestamp() -> String {
+    now()
+}
+
+/// Where marks that belong to no book (the settings) are filed.
+fn no_book() -> BookKey {
+    BookKey::new("", 0)
+}
+
+/// What a [`DirtyMark`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dirty {
+    Progress,
+    Rate,
+    /// `reference` is the note's uid.
+    Note,
+    Settings,
+}
+
+impl Dirty {
+    fn as_str(self) -> &'static str {
+        match self {
+            Dirty::Progress => "progress",
+            Dirty::Rate => "rate",
+            Dirty::Note => "note",
+            Dirty::Settings => "settings",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "progress" => Dirty::Progress,
+            "rate" => Dirty::Rate,
+            "note" => Dirty::Note,
+            "settings" => Dirty::Settings,
+            _ => return None,
+        })
+    }
+}
+
+/// Something changed here that the other devices have not been told about.
+#[derive(Debug, Clone)]
+pub struct DirtyMark {
+    pub kind: Dirty,
+    pub book: BookKey,
+    pub reference: String,
+    pub at: String,
+}
+
+/// A note as another device has it.
+#[derive(Debug, Clone)]
+pub struct RemoteNote {
+    pub seq: i64,
+    pub quote: String,
+    pub note: String,
+    pub created_at: String,
+    pub at: String,
+    pub deleted: bool,
 }
 
 #[cfg(test)]
@@ -690,6 +993,48 @@ mod tests {
         assert!(store.pregen(&k).unwrap().unwrap().done_at.is_some());
         assert!(store.remove_pregen(&k).unwrap());
         assert!(store.pregen(&k).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_marks() {
+        let dir = std::env::temp_dir().join(format!("auris-test-sync-{}", std::process::id()));
+        let mut store = Store::open(&dir.join("t.db")).unwrap();
+        let k = BookKey::new("main", 3);
+        let chapters = vec![clean::Chapter {
+            title: "一".into(),
+            level: 0,
+            paras: vec![clean::Para { kind: BlockKind::Para, sentences: clean::split_block("甲。乙。丙。", Lang::Zh) }],
+        }];
+        store.save_import(&k, "书", Lang::Zh, &Source { path: "a.epub".into(), size: 1, mtime: 2 }, &chapters).unwrap();
+        store.set_progress(&k, 1).unwrap();
+        let n = store.add_note(&k, 2, "丙。", "").unwrap();
+        let marks = store.dirty().unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!([Dirty::Progress, Dirty::Note].iter().all(|k| marks.iter().any(|m| m.kind == *k)));
+        // An older change from elsewhere loses to the one here that is not pushed yet.
+        assert!(!store.apply_progress(&k, 0, "2000-01-01T00:00:00Z").unwrap());
+        for m in &marks {
+            store.clear_dirty(m).unwrap();
+        }
+        assert!(store.dirty().unwrap().is_empty());
+        assert!(store.apply_progress(&k, 2, "2999-01-01T00:00:00Z").unwrap());
+        assert_eq!(store.progress(&k).unwrap().unwrap().seq, 2);
+        let remote = RemoteNote {
+            seq: 0,
+            quote: "甲。".into(),
+            note: "新".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            at: "2999-01-01T00:00:00Z".into(),
+            deleted: false,
+        };
+        assert!(store.apply_note(&k, "abc", &remote).unwrap());
+        assert_eq!(store.notes(&k).unwrap().len(), 2);
+        assert!(store.dirty().unwrap().is_empty(), "applying leaves no mark");
+        assert!(store.delete_note(n.id).unwrap());
+        assert_eq!(store.dirty().unwrap()[0].kind, Dirty::Note);
+        assert_eq!(store.find_sentence(&k, "乙。", 0).unwrap(), Some(1));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

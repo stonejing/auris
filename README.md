@@ -58,7 +58,9 @@ Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows
 ## 结构
 
 - `crates/core`：Calibre 读取、EPUB 解析、文本清洗、Edge TTS 客户端、调用 Lark 的精品朗读客户端和音频缓存、SQLite 存储
-- `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面
+- `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面；`sync.rs` 和 Auris Cloud 同步
+- `crates/cloud`：Auris Cloud，部署在 oracle-test 上的同步服务和网页版（PostgreSQL），设计和上线步骤见 [docs/sync-design.md](docs/sync-design.md)
+- `crates/proto`：桌面版、云端和其他客户端之间的同步协议类型
 - `src-tauri`：桌面外壳
 - `web`：React 播放器
 

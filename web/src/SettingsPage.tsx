@@ -1,6 +1,9 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   api,
+  caps,
+  type CloudDevice,
+  type SyncStatus,
   type ConfigPatch,
   type ConfigView,
   type Lang,
@@ -14,9 +17,17 @@ import { marksEnabled, setMarksEnabled } from "./HappyPath";
 import { furiganaEnabled, setFuriganaEnabled } from "./prefs";
 import { Icon } from "./icons";
 
-const SECTIONS = [
+/** On Auris Cloud there is nothing of the desktop's to set up. */
+const CLOUD_SECTIONS = [
   { id: "voice", label: "朗读与声音" },
   { id: "reading", label: "阅读" },
+  { id: "devices", label: "设备" },
+];
+
+const DESKTOP_SECTIONS = [
+  { id: "voice", label: "朗读与声音" },
+  { id: "reading", label: "阅读" },
+  { id: "cloud", label: "云同步" },
   { id: "library", label: "书库" },
   { id: "papers", label: "论文与笔记" },
   { id: "translate", label: "翻译" },
@@ -55,7 +66,7 @@ export function SettingsPage({
   const mainRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    api.config().then(setCfg, (e: Error) => setError(e.message));
+    if (caps.desktop) api.config().then(setCfg, (e: Error) => setError(e.message));
   }, []);
 
   useEffect(() => {
@@ -67,7 +78,7 @@ export function SettingsPage({
   // Highlight the section being read in the left nav.
   useEffect(() => {
     const root = mainRef.current;
-    if (!root || !cfg) return;
+    if (!root || (!cfg && caps.desktop)) return;
     const obs = new IntersectionObserver(
       (entries) => {
         const top = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
@@ -104,7 +115,7 @@ export function SettingsPage({
         <h1>设置</h1>
       </header>
       <nav className="settings-nav" aria-label="设置分类">
-        {SECTIONS.map((s) => (
+        {(caps.desktop ? DESKTOP_SECTIONS : CLOUD_SECTIONS).map((s) => (
           <button key={s.id} className={active === s.id ? "side-item on" : "side-item"} onClick={() => jump(s.id)}>
             <span className="side-label">{s.label}</span>
           </button>
@@ -131,8 +142,21 @@ export function SettingsPage({
           <ReadingSettings />
         </Section>
 
+        {!caps.desktop && (
+          <Section id="devices" title="设备" desc="登录过 Auris Cloud 的设备。退出一台设备后，它要重新输入密码才能再用。">
+            <CloudDevices onToast={setToast} />
+          </Section>
+        )}
+
         {cfg && (
           <>
+            <Section
+              id="cloud"
+              title="云同步"
+              desc="登录 Auris Cloud 后，听过的书、整本预生成的书和手动放上去的书会传到云端书架；进度、笔记、每本书的语速和声音设置在所有设备间同步。在后台进行，断网时攒着，联网后自动补上。"
+            >
+              <CloudSync onToast={setToast} />
+            </Section>
             <Section id="library" title="书库" desc="可以添加多个 Calibre 书库，书库里的书会合在一起显示。Auris 只读取书库，从不修改它。改动立即生效。">
               <LibrarySettings
                 cfg={cfg}
@@ -178,6 +202,131 @@ export function SettingsPage({
       </div>
       {toast && <div className="toast">{toast}</div>}
     </div>
+  );
+}
+
+/** How long ago an RFC 3339 time was, roughly. */
+function ago(at: string): string {
+  const secs = Math.max(0, (Date.now() - Date.parse(at)) / 1000);
+  if (secs < 60) return "刚刚";
+  if (secs < 3600) return `${Math.round(secs / 60)} 分钟前`;
+  if (secs < 86400) return `${Math.round(secs / 3600)} 小时前`;
+  return `${Math.round(secs / 86400)} 天前`;
+}
+
+/** The desktop app's link to Auris Cloud: log in, see how it is going, log out. */
+function CloudSync({ onToast }: { onToast: (m: string) => void }) {
+  const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [url, setUrl] = useState("https://auris.forgotway.com");
+  const [password, setPassword] = useState("");
+  const [device, setDevice] = useState("Windows 台式机");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => api.syncStatus().then((s) => alive && setStatus(s), () => undefined);
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const login = async () => {
+    setBusy(true);
+    try {
+      setStatus(await api.syncLogin(url.trim(), password, device.trim()));
+      setPassword("");
+      onToast("已登录，开始同步");
+    } catch (e) {
+      onToast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = async () => {
+    await api.syncLogout();
+    setStatus(await api.syncStatus());
+    onToast("已退出云同步");
+  };
+
+  if (!status) return <p className="muted small">加载中…</p>;
+  if (!status.url) {
+    return (
+      <>
+        <Row label="地址">
+          <input value={url} onChange={(e) => setUrl(e.target.value)} />
+        </Row>
+        <Row label="密码" hint="Auris Cloud 的密码">
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        </Row>
+        <Row label="设备名称" hint="在其他设备的设备列表里显示">
+          <input value={device} onChange={(e) => setDevice(e.target.value)} />
+        </Row>
+        <div className="set-row">
+          <button className="btn" disabled={busy || !password || !url} onClick={() => void login()}>
+            {busy ? "登录中…" : "登录并开始同步"}
+          </button>
+        </div>
+      </>
+    );
+  }
+  let state: string;
+  if (status.error) state = status.error;
+  else if (status.last_ok) state = `${ago(status.last_ok)}同步过 · 云端书架 ${status.books} 本`;
+  else state = "正在同步…";
+  return (
+    <>
+      <Row label="云端" hint={status.url}>
+        <Status ok={!status.error && status.last_ok !== null} text={status.error ? "出错" : status.last_ok ? "已连接" : "连接中"} />
+      </Row>
+      <Row label="状态" hint={status.pending > 0 ? `${status.pending} 处改动等待上传` : undefined}>
+        <span className={status.error ? "err small" : "small"}>{state}</span>
+      </Row>
+      <div className="set-row">
+        <button className="btn-text" onClick={() => void api.syncNow().then(() => onToast("马上同步"))}>
+          立即同步
+        </button>
+        <button className="btn-text" onClick={() => void logout()}>
+          退出云同步
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** On the cloud: every device that is logged in. */
+function CloudDevices({ onToast }: { onToast: (m: string) => void }) {
+  const [devices, setDevices] = useState<CloudDevice[] | null>(null);
+  const load = () => api.devices().then(setDevices, (e: Error) => onToast(e.message));
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const remove = async (d: CloudDevice) => {
+    if (d.this) {
+      await api.logout();
+      window.location.reload();
+      return;
+    }
+    await api.removeDevice(d.id);
+    onToast(`已退出 ${d.name}`);
+    void load();
+  };
+
+  if (!devices) return <p className="muted small">加载中…</p>;
+  return (
+    <>
+      {devices.map((d) => (
+        <Row key={d.id} label={d.this ? `${d.name}（这台）` : d.name} hint={`最近使用：${ago(d.last_seen)}`}>
+          <button className="btn-text" onClick={() => void remove(d)}>
+            退出
+          </button>
+        </Row>
+      ))}
+    </>
   );
 }
 
@@ -300,9 +449,11 @@ function VoiceSettings({
           onChange={(e) => onChange({ rate: Number(e.target.value) })}
         />
       </Row>
-      <Row label="优先播放精品朗读" hint="已用 CosyVoice 预生成的句子用它播放，其余用上面的声音">
-        <Toggle checked={settings.settings.narrated} onChange={(v) => onChange({ narrated: v })} />
-      </Row>
+      {caps.desktop && (
+        <Row label="优先播放精品朗读" hint="已用 CosyVoice 预生成的句子用它播放，其余用上面的声音">
+          <Toggle checked={settings.settings.narrated} onChange={(v) => onChange({ narrated: v })} />
+        </Row>
+      )}
     </>
   );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Lang, type Pregen, type SettingsView } from "./api";
+import { api, caps, type Lang, type Pregen, type SettingsView } from "./api";
 import { Icon } from "./icons";
 
 const LANG_LABEL: Record<Lang, string> = { zh: "中文", en: "English", ja: "日本語" };
@@ -11,10 +11,13 @@ export function SettingsPanel({
   onBookRateChange,
   onChange,
   onClose,
+  cloudWanted,
 }: {
   settings: SettingsView;
   /** The open book, for its whole-book narration. */
   bookKey?: string;
+  /** Desktop, logged in to the cloud: whether the book was put on the cloud shelf by hand. */
+  cloudWanted?: boolean;
   /** The open book's own rate; null follows the default. */
   bookRate: number | null;
   onBookRateChange: (rate: number | null) => void;
@@ -62,13 +65,35 @@ export function SettingsPanel({
           恢复默认语速（{settings.settings.rate.toFixed(1)}×）
         </button>
       )}
-      <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，能逐词高亮；「Lark ·」开头的声音由本机的 Lark 用显卡现场合成，Lark 要在运行，只高亮整句，MOSS-Nano 最快。</p>
-      <label className="check">
-        <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
-        <span>优先播放精品朗读（Lark 预生成的音频）</span>
-      </label>
-      {bookKey !== undefined && <Narration bookKey={bookKey} />}
+      {caps.desktop ? (
+        <>
+          <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，能逐词高亮；「Lark ·」开头的声音由本机的 Lark 用显卡现场合成，Lark 要在运行，只高亮整句，MOSS-Nano 最快。</p>
+          <label className="check">
+            <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
+            <span>优先播放精品朗读（Lark 预生成的音频）</span>
+          </label>
+          {bookKey !== undefined && <Narration bookKey={bookKey} />}
+          {bookKey !== undefined && cloudWanted !== undefined && <CloudShelf bookKey={bookKey} wanted={cloudWanted} />}
+        </>
+      ) : (
+        <p className="muted small">每句话按其语言自动选择声音，由 Auris Cloud 用 Edge 语音合成，能逐词高亮。声音设置在所有设备间同步。</p>
+      )}
     </div>
+  );
+}
+
+/** Desktop, logged in to the cloud: keep this book on the cloud shelf. */
+function CloudShelf({ bookKey, wanted }: { bookKey: string; wanted: boolean }) {
+  const [on, setOn] = useState(wanted);
+  const change = (v: boolean) => {
+    setOn(v);
+    api.setCloudShelf(bookKey, v).catch(() => setOn(!v));
+  };
+  return (
+    <label className="check">
+      <input type="checkbox" checked={on} onChange={(e) => change(e.target.checked)} />
+      <span>放到云端书架（听过的书会自动放上去）</span>
+    </label>
   );
 }
 

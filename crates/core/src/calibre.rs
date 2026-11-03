@@ -57,6 +57,9 @@ pub struct Book {
     /// The library this book is in.
     pub lib: String,
     pub id: i64,
+    /// Calibre's own id for the book, the same in every copy of the library:
+    /// what other devices know the book by.
+    pub uuid: String,
     pub title: String,
     pub authors: Vec<String>,
     pub languages: Vec<String>,
@@ -138,7 +141,7 @@ impl Library {
         }
 
         let mut stmt = conn.prepare(
-            "SELECT id, title, path, has_cover, series_index, timestamp FROM books ORDER BY timestamp DESC",
+            "SELECT id, title, path, has_cover, series_index, timestamp, uuid FROM books ORDER BY timestamp DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -148,11 +151,12 @@ impl Library {
                 r.get::<_, bool>(3)?,
                 r.get::<_, Option<f64>>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, title, path, has_cover, series_index, added) = row?;
+            let (id, title, path, has_cover, series_index, added, uuid) = row?;
             let book_files = files.remove(&id).unwrap_or_default();
             let mut formats: Vec<String> = book_files.keys().cloned().collect();
             formats.sort();
@@ -160,6 +164,7 @@ impl Library {
             out.push(Book {
                 lib: self.id.clone(),
                 id,
+                uuid: uuid.unwrap_or_default(),
                 title,
                 authors: authors.get(&id).cloned().unwrap_or_default(),
                 languages: langs.get(&id).cloned().unwrap_or_default(),

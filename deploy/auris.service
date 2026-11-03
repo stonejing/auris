@@ -1,0 +1,20 @@
+[Unit]
+Description=Auris Cloud
+After=network.target postgresql.service
+Requires=postgresql.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/auris
+# DATABASE_URL and AURIS_PASSWORD_HASH.
+EnvironmentFile=/etc/auris.env
+Environment=AURIS_BIND=127.0.0.1:18090
+Environment=AURIS_MEDIA_DIR=/var/lib/auris/media
+Environment=AURIS_ACCEL=/_media/
+ExecStart=/opt/auris/server
+Restart=on-failure
+RestartSec=3
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

@@ -27,6 +27,21 @@ pub struct Config {
     pub zotero: Option<PathBuf>,
     /// The folder in the Obsidian vault that paper notes are written to.
     pub obsidian: Option<PathBuf>,
+    /// Auris Cloud, which this device syncs with.
+    pub cloud: Option<CloudConfig>,
+}
+
+/// Where Auris Cloud is and this device's token for it (from logging in in settings).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudConfig {
+    pub url: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for CloudConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudConfig").field("url", &self.url).finish_non_exhaustive()
+    }
 }
 
 /// The id of the library from before Auris knew more than one; data saved
@@ -84,6 +99,7 @@ struct FileConfig {
     happypath: Option<HappyPathConfig>,
     zotero: Option<PathBuf>,
     obsidian: Option<PathBuf>,
+    cloud: Option<CloudConfig>,
 }
 
 impl FileConfig {
@@ -170,7 +186,8 @@ impl Config {
         let happypath = HappyPathConfig::from_env().or(file.happypath);
         let zotero = file.zotero.or_else(crate::zotero::default_dir);
         let obsidian = file.obsidian.filter(|p| !p.as_os_str().is_empty());
-        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath, zotero, obsidian })
+        let cloud = file.cloud.filter(|c| !c.url.is_empty() && !c.token.is_empty());
+        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath, zotero, obsidian, cloud })
     }
 }
 

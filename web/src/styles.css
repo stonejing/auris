@@ -899,6 +899,30 @@ span.toc-caret {
   accent-color: var(--accent);
 }
 
+/* ---------- Auris Cloud login ---------- */
+
+.login {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(320px, 100%);
+  color: var(--text);
+  text-align: left;
+}
+
+.login .brand {
+  justify-content: center;
+}
+
+.login input {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
 /* ---------- reading actions & notes ---------- */
 
 .player .toc {

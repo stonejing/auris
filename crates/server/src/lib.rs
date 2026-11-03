@@ -26,6 +26,7 @@ mod hp;
 mod papers;
 mod pregen;
 mod settings;
+mod sync;
 mod web;
 
 pub struct AppState {
@@ -53,6 +54,11 @@ pub struct AppState {
     paper_marks: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
     /// The Obsidian folder paper notes are written to.
     obsidian: std::sync::RwLock<Option<std::path::PathBuf>>,
+    /// Auris Cloud; replaced when logging in or out in settings.
+    cloud: std::sync::RwLock<Option<auris_core::config::CloudConfig>>,
+    sync_status: Mutex<sync::SyncStatus>,
+    /// Nudges the sync loop after a change here.
+    sync_wake: tokio::sync::Notify,
 }
 
 type S = State<Arc<AppState>>;
@@ -66,7 +72,11 @@ impl AppState {
         let happypath = cfg.happypath.clone().map(|c| Arc::new(auris_core::happypath::HappyPath::new(c)));
         let zotero = cfg.zotero.clone().map(|dir| Arc::new(auris_core::zotero::Zotero::new(dir, &cfg.cache_dir)));
         let obsidian = std::sync::RwLock::new(cfg.obsidian.clone());
+        let cloud = std::sync::RwLock::new(cfg.cloud.clone());
         Ok(Arc::new(Self {
+            cloud,
+            sync_status: Mutex::default(),
+            sync_wake: tokio::sync::Notify::new(),
             cfg,
             libs,
             store: Mutex::new(store),
@@ -220,6 +230,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/papers/{key}/known", post(papers::known))
         .route("/papers/{key}/export", post(papers::export))
         .route("/paper-notes/{id}", patch(papers::update_note).delete(papers::delete_note))
+        .route("/capabilities", get(capabilities))
+        .route("/books/{lib}/{id}/cloud", put(sync::put_wanted))
+        .route("/sync", get(sync::status).delete(sync::logout))
+        .route("/sync/login", post(sync::login))
+        .route("/sync/now", post(sync::now))
         .with_state(state);
     Router::new()
         .nest("/api", api)
@@ -231,6 +246,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 pub async fn serve(state: Arc<AppState>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
     tokio::spawn(pregen::run(state.clone()));
     tokio::spawn(hp::resend_pending(state.clone()));
+    tokio::spawn(sync::run(state.clone()));
     axum::serve(listener, router(state)).await.context("server stopped")
 }
 
@@ -261,6 +277,10 @@ impl IntoResponse for ApiError {
 }
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
+
+async fn capabilities() -> Json<auris_proto::Capabilities> {
+    Json(auris_proto::Capabilities { kind: "desktop".into(), desktop: true, login: false })
+}
 
 /// `/books/{lib}/{id}`.
 type KeyPath = Path<(String, i64)>;
@@ -299,17 +319,25 @@ struct BookDetail {
     description: Vec<String>,
     /// The book's own speaking rate; null follows the settings.
     rate: Option<f64>,
+    /// While logged in to the cloud: whether the book was put on its shelf by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cloud_wanted: Option<bool>,
 }
 
 async fn book_detail(State(s): S, Path(p): KeyPath) -> ApiResult<BookDetail> {
     let key = key(p);
     let book = s.book(&key)?;
     let description = s.library(&key.lib)?.description(key.id)?;
-    let (progress, rate) = {
+    let synced = s.cloud.read().unwrap().is_some();
+    let (progress, rate, cloud_wanted) = {
         let store = s.store.lock().unwrap();
-        (store.progress(&key)?, store.book_rate(&key)?)
+        let wanted = match synced {
+            true => Some(store.sync_books()?.iter().any(|(k, _, w)| *k == key && *w)),
+            false => None,
+        };
+        (store.progress(&key)?, store.book_rate(&key)?, wanted)
     };
-    Ok(Json(BookDetail { view: BookView::new(book, progress), description, rate }))
+    Ok(Json(BookDetail { view: BookView::new(book, progress), description, rate, cloud_wanted }))
 }
 
 async fn cover(State(s): S, Path(p): KeyPath) -> Result<Response, ApiError> {
@@ -393,6 +421,11 @@ async fn chapter(State(s): S, Path((lib, id, idx)): Path<(String, i64, i64)>) ->
     if segments.is_empty() {
         return Err(ApiError::not_found("chapter not found"));
     }
+    Ok(Json(chapter_view(idx, segments)))
+}
+
+/// A chapter as the player shows it; also what is published to the cloud.
+fn chapter_view(idx: i64, segments: Vec<auris_core::store::Segment>) -> ChapterView {
     let japanese = japanese_chapter(&segments);
     let mut paras: Vec<ParaView> = Vec::new();
     let mut last_para = -1;
@@ -412,7 +445,7 @@ async fn chapter(State(s): S, Path((lib, id, idx)): Path<(String, i64, i64)>) ->
             br: seg.line_end,
         });
     }
-    Ok(Json(ChapterView { idx, paras }))
+    ChapterView { idx, paras }
 }
 
 /// A line of only kanji reads as Chinese on its own; in a mostly Japanese
@@ -478,6 +511,7 @@ struct ProgressBody {
 
 async fn put_progress(State(s): S, Path(p): KeyPath, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
     s.store.lock().unwrap().set_progress(&key(p), body.seq)?;
+    s.sync_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -492,6 +526,7 @@ async fn put_book_rate(State(s): S, Path(p): KeyPath, Json(body): Json<RateBody>
         return Err(ApiError::unprocessable("rate must be between 0.25 and 4"));
     }
     s.store.lock().unwrap().set_book_rate(&key(p), body.rate)?;
+    s.sync_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -591,6 +626,7 @@ async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<Sta
         return Err(ApiError::unprocessable("rate must be between 0.25 and 4"));
     }
     s.store.lock().unwrap().set_settings(&settings)?;
+    s.sync_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -616,7 +652,9 @@ async fn add_note(State(s): S, Path(p): KeyPath, Json(body): Json<NewNote>) -> A
     if store.segment(&key, body.seq)?.is_none() {
         return Err(ApiError::not_found("sentence not found"));
     }
-    Ok(Json(store.add_note(&key, body.seq, quote, body.note.trim())?))
+    let note = store.add_note(&key, body.seq, quote, body.note.trim())?;
+    s.sync_wake.notify_one();
+    Ok(Json(note))
 }
 
 #[derive(Deserialize)]
@@ -626,6 +664,7 @@ struct NoteEdit {
 
 async fn update_note(State(s): S, Path(id): Path<i64>, Json(body): Json<NoteEdit>) -> Result<StatusCode, ApiError> {
     if s.store.lock().unwrap().update_note(id, body.note.trim())? {
+        s.sync_wake.notify_one();
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found("note not found"))
@@ -634,6 +673,7 @@ async fn update_note(State(s): S, Path(id): Path<i64>, Json(body): Json<NoteEdit
 
 async fn delete_note(State(s): S, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
     if s.store.lock().unwrap().delete_note(id)? {
+        s.sync_wake.notify_one();
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found("note not found"))

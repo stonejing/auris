@@ -847,6 +847,7 @@ export function Player({
         <SettingsPanel
           settings={settings}
           bookKey={book.key}
+          cloudWanted={book.cloud_wanted}
           bookRate={book.rate}
           onBookRateChange={onBookRateChange}
           onChange={onSettingsChange}

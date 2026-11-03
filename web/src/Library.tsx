@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { api, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
+import { api, caps, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
 import { Icon } from "./icons";
 
 /** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `lib:main`, `series:牛津通识读本`). */
@@ -145,7 +145,7 @@ export function Library({
           if (cancelled) return;
           setError(null);
           setBooks(b);
-          api.libraries().then((v) => !cancelled && setLibs(v.libraries), () => undefined);
+          if (caps.desktop) api.libraries().then((v) => !cancelled && setLibs(v.libraries), () => undefined);
         },
         (e: Error) => {
           if (cancelled) return;
@@ -206,6 +206,14 @@ export function Library({
 
   if (error) return <div className="center-note">无法读取书库：{error}</div>;
   if (!books) return <div className="center-note">正在读取书库…</div>;
+  if (books.length === 0 && !caps.desktop) {
+    return (
+      <div className="center-note">
+        <p>云端书架还是空的。</p>
+        <p className="muted small">在电脑上的 Auris 里登录云同步，听过的书、整本预生成的书和手动放上去的书会出现在这里。</p>
+      </div>
+    );
+  }
   if (books.length === 0 && libs.every((l) => !l.ok)) {
     return (
       <div className="center-note">
@@ -392,13 +400,15 @@ function Sidebar({
         <div className="side-group">
           {SHELVES.map((s) => item(`shelf:${s.key}`, s.label, counts.shelf[s.key]))}
         </div>
-        <div className="side-group">
-          <div className="side-head">阅读</div>
-          <button className="side-item" onClick={onPapers}>
-            <span className="side-label">论文（Zotero）</span>
-            <Icon name="chevron" />
-          </button>
-        </div>
+        {caps.desktop && (
+          <div className="side-group">
+            <div className="side-head">阅读</div>
+            <button className="side-item" onClick={onPapers}>
+              <span className="side-label">论文（Zotero）</span>
+              <Icon name="chevron" />
+            </button>
+          </div>
+        )}
         {libs.length > 1 && (
           <div className="side-group">
             <div className="side-head">书库</div>

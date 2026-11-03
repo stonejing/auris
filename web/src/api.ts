@@ -31,6 +31,8 @@ export interface BookDetail extends Book {
   description: string[];
   /** The book's own speaking rate; null follows the settings. */
   rate: number | null;
+  /** Desktop, while logged in to the cloud: put on the cloud shelf by hand. Absent otherwise. */
+  cloud_wanted?: boolean;
 }
 
 export interface ChapterInfo {
@@ -333,6 +335,48 @@ export interface Cleared {
   kept: number;
 }
 
+/** What the server this page came from can do: the desktop app, or Auris Cloud. */
+export interface Capabilities {
+  kind: "desktop" | "cloud";
+  /** Calibre libraries, papers, Happy Path, Lark and the narrator. */
+  desktop: boolean;
+  /** Requests need this browser to be logged in. */
+  login: boolean;
+}
+
+/** Set once at startup (see main.tsx), before anything renders. */
+export let caps: Capabilities = { kind: "desktop", desktop: true, login: false };
+
+export async function loadCaps(): Promise<Capabilities> {
+  try {
+    const res = await fetch("/api/capabilities");
+    // An older desktop app has no such route: it is the desktop.
+    if (res.ok) caps = (await res.json()) as Capabilities;
+  } catch {
+    // Server not up yet; the views retry on their own.
+  }
+  return caps;
+}
+
+/** The desktop app's link to Auris Cloud. */
+export interface SyncStatus {
+  /** The cloud's address while logged in, else null. */
+  url: string | null;
+  last_ok: string | null;
+  error: string | null;
+  books: number;
+  pending: number;
+}
+
+export interface CloudDevice {
+  id: string;
+  name: string;
+  created_at: string;
+  last_seen: string;
+  /** The device asking. */
+  this: boolean;
+}
+
 /**
  * The Auris server did not answer at all (restarting, or the dev proxy could
  * not reach it), as opposed to answering with an error. Worth retrying.
@@ -355,6 +399,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Not JSON; keep the status line.
     }
+    // Logged out on the cloud (from another device, say): back to the login page.
+    if (res.status === 401 && caps.login) window.dispatchEvent(new Event("auris-logged-out"));
     // Our own errors always carry a message; a bare gateway error is the proxy.
     throw Object.assign(new Error(message), { down: !explained && res.status >= 502 && res.status <= 504 });
   }
@@ -459,4 +505,15 @@ export const api = {
   addLibrary: (path: string, name = "") => send<LibrariesView>("POST", "/libraries", { path, name }),
   editLibrary: (id: string, edit: { name?: string; path?: string }) => send<LibrariesView>("PATCH", `/libraries/${id}`, edit),
   removeLibrary: (id: string) => request<LibrariesView>(`/libraries/${id}`, { method: "DELETE" }),
+  // Auris Cloud, from a browser.
+  login: (password: string, device: string) => send<{ device_id: string }>("POST", "/auth/login", { password, device }),
+  logout: () => request<void>("/auth/logout", { method: "POST" }),
+  devices: () => request<CloudDevice[]>("/auth/devices"),
+  removeDevice: (id: string) => request<void>(`/auth/devices/${id}`, { method: "DELETE" }),
+  // The desktop app's sync with the cloud.
+  syncStatus: () => request<SyncStatus>("/sync"),
+  syncLogin: (url: string, password: string, device: string) => send<SyncStatus>("POST", "/sync/login", { url, password, device }),
+  syncLogout: () => request<void>("/sync", { method: "DELETE" }),
+  syncNow: () => request<void>("/sync/now", { method: "POST" }),
+  setCloudShelf: (key: string, wanted: boolean) => put(`/books/${key}/cloud`, { wanted }),
 };

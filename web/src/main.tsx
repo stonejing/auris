@@ -1,8 +1,9 @@
 import { StrictMode, Suspense, lazy, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import { api, serverDown, type BookDetail, type SettingsView } from "./api";
+import { api, caps, loadCaps, serverDown, type BookDetail, type SettingsView } from "./api";
 import { Engine } from "./engine";
 import { Library } from "./Library";
+import { Login } from "./Login";
 import { MiniPlayer } from "./MiniPlayer";
 import { Papers } from "./Papers";
 import { Player } from "./Player";
@@ -158,6 +159,9 @@ function App() {
         onBeforePreview={() => sessionRef.current?.engine.pause()}
       />
     );
+  } else if (paperRoute !== null && !caps.desktop) {
+    // Papers live in Zotero on the desktop.
+    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} onOpenPapers={goLibrary} />;
   } else if (paperRoute === "") {
     view = <Papers onOpen={(key) => (window.location.hash = `#/paper/${key}`)} onBack={goLibrary} />;
   } else if (paperRoute !== null) {
@@ -262,8 +266,23 @@ function MediaControls({ session }: { session: Session }) {
   return null;
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+/** The cloud wants a login first; the desktop app never does. */
+function Root({ loggedIn }: { loggedIn: boolean }) {
+  const [ok, setOk] = useState(loggedIn);
+  useEffect(() => {
+    const out = () => setOk(false);
+    window.addEventListener("auris-logged-out", out);
+    return () => window.removeEventListener("auris-logged-out", out);
+  }, []);
+  return ok ? <App /> : <Login />;
+}
+
+void loadCaps().then(async (c) => {
+  // Any request that needs a device tells whether this browser is logged in.
+  const loggedIn = !c.login || (await fetch("/api/auth/devices").then((r) => r.status !== 401, () => true));
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <Root loggedIn={loggedIn} />
+    </StrictMode>,
+  );
+});
