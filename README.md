@@ -61,6 +61,7 @@ Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows
 - `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面；`sync.rs` 和 Auris Cloud 同步
 - `crates/cloud`：Auris Cloud，部署在 oracle-test 上的同步服务和网页版（PostgreSQL），设计和上线步骤见 [docs/sync-design.md](docs/sync-design.md)
 - `crates/proto`：桌面版、云端和其他客户端之间的同步协议类型
+- `ios`：iOS App（SwiftUI），听云端书架上的书，锁屏连续朗读，进度同步；构建见 [ios/README.md](ios/README.md)
 - `src-tauri`：桌面外壳
 - `web`：React 播放器
 
