@@ -42,7 +42,7 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Text(client.base.host ?? "")
+                        Text(account.username.isEmpty ? "已登录" : "已登录：\(account.username)")
                         Button("退出登录", role: .destructive) {
                             reader.stop()
                             Task { await account.logout() }

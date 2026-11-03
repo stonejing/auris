@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// `POST /api/auth/login`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
+    pub username: String,
     pub password: String,
     /// Shown in the list of devices, e.g. "Windows 台式机".
     pub device: String,

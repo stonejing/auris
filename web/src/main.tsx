@@ -1,6 +1,6 @@
 import { StrictMode, Suspense, lazy, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import { api, caps, loadCaps, serverDown, type BookDetail, type SettingsView } from "./api";
+import { api, apiFetch, caps, loadCaps, serverDown, type BookDetail, type SettingsView } from "./api";
 import { Engine } from "./engine";
 import { Library } from "./Library";
 import { Login } from "./Login";
@@ -279,7 +279,7 @@ function Root({ loggedIn }: { loggedIn: boolean }) {
 
 void loadCaps().then(async (c) => {
   // Any request that needs a device tells whether this browser is logged in.
-  const loggedIn = !c.login || (await fetch("/api/auth/devices").then((r) => r.status !== 401, () => true));
+  const loggedIn = !c.login || (await apiFetch("/api/auth/devices").then((r) => r.ok, () => false));
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <Root loggedIn={loggedIn} />

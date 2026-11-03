@@ -33,7 +33,7 @@ Signing does not work over SSH (Xcode's account lives in the logged-in session).
 
 ## Trying it in the simulator
 
-Debug builds read `AURIS_TEST_URL` + `AURIS_TEST_PASSWORD` (log in), `AURIS_TEST_OPEN` (open the first
+Debug builds read `AURIS_TEST_USER` + `AURIS_TEST_PASSWORD` (log in; `AURIS_TEST_URL` for another server), `AURIS_TEST_OPEN` (open the first
 book) and `AURIS_TEST_PLAY` (and read it) from the environment (`DebugLaunch.swift`), so a script can
 drive it: `SIMCTL_CHILD_AURIS_TEST_PLAY=1 xcrun simctl launch <sim> com.forgotway.auris`. With the
 cloud running on another machine, `ssh -R 18090:127.0.0.1:18090 mac-mini` makes it

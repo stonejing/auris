@@ -1,6 +1,7 @@
 #!/bin/bash
-# Installs a release of Auris Cloud on oracle-test: reads a .tar.gz on stdin holding `server` and
-# `web/`, swaps it in, restarts the service and rolls back if it does not come up healthy.
+# Installs a release of Auris Cloud on oracle-test: reads a .tar.gz on stdin holding `server`,
+# swaps it in, restarts the service and rolls back if it does not come up healthy. (The web app is
+# on Cloudflare Pages, not here.)
 #
 # The CI deploy key may run only this (in ~/.ssh/authorized_keys of ubuntu):
 #   command="/usr/local/sbin/auris-deploy",restrict ssh-ed25519 AAAA… auris-ci
@@ -10,48 +11,33 @@ new="$root/incoming"
 rm -rf -- "$new"
 mkdir -p "$new"
 tar -xzf - -C "$new"
-[[ -x "$new/server" && -f "$new/web/index.html" ]] || { echo "release is missing server or web/" >&2; exit 1; }
-
-swap_in() {
-  # $1 = the folder whose server and web become current.
-  install -m 755 "$1/server" "$root/server.next"
-  mv -f "$root/server.next" "$root/server"
-  rm -rf -- "$root/web.next"
-  cp -r "$1/web" "$root/web.next"
-  rm -rf -- "$root/web.old"
-  [[ -d "$root/web" ]] && mv "$root/web" "$root/web.old"
-  mv "$root/web.next" "$root/web"
-}
+[[ -x "$new/server" ]] || { echo "release has no server" >&2; exit 1; }
 
 healthy() {
   for _ in $(seq 1 20); do
-    curl -fsS --max-time 2 http://127.0.0.1:18090/health >/dev/null 2>&1 && return 0
+    curl -fsS --max-time 2 http://127.0.0.1:18097/api/capabilities 2>/dev/null | grep -q '"kind":"cloud"' && return 0
     sleep 1
   done
   return 1
 }
 
 # Keep what is running now for a rollback.
-rm -rf -- "$root/previous"
-if [[ -x "$root/server" ]]; then
-  mkdir -p "$root/previous"
-  cp "$root/server" "$root/previous/server"
-  cp -r "$root/web" "$root/previous/web"
-fi
+[[ -x "$root/server" ]] && cp "$root/server" "$root/server.prev"
+install -m 755 "$new/server" "$root/server.next"
+mv -f "$root/server.next" "$root/server"
+rm -rf -- "$new"
 
-swap_in "$new"
 sudo systemctl enable --quiet auris
 sudo systemctl restart auris
 if healthy; then
   echo "Auris Cloud is up"
-  rm -rf -- "$new"
   exit 0
 fi
 
 echo "the new release did not come up healthy:" >&2
 sudo journalctl -u auris -n 30 --no-pager >&2 || true
-if [[ -d "$root/previous" ]]; then
-  swap_in "$root/previous"
+if [[ -x "$root/server.prev" ]]; then
+  cp "$root/server.prev" "$root/server"
   sudo systemctl restart auris
   healthy && echo "rolled back to the previous release" >&2
 fi

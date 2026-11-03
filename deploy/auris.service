@@ -6,9 +6,9 @@ Requires=postgresql.service
 [Service]
 User=ubuntu
 WorkingDirectory=/opt/auris
-# DATABASE_URL and AURIS_PASSWORD_HASH.
+# DATABASE_URL and AURIS_WEB_ORIGINS.
 EnvironmentFile=/etc/auris.env
-Environment=AURIS_BIND=127.0.0.1:18090
+Environment=AURIS_BIND=127.0.0.1:18097
 Environment=AURIS_MEDIA_DIR=/var/lib/auris/media
 Environment=AURIS_ACCEL=/_media/
 ExecStart=/opt/auris/server

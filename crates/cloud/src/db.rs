@@ -1,49 +1,71 @@
-//! The cloud's PostgreSQL tables. Every synced row carries `version`, taken
-//! from one sequence when it is written: a pull asks for what is newer than
-//! the last version it saw. Times are RFC 3339 text in UTC, as the clients
-//! write them, so they compare as strings.
+//! The cloud's PostgreSQL tables. Everything a user has (books, positions,
+//! notes, rates, settings, devices) carries `owner`, their id; no query reads
+//! across owners. Every synced row carries `version`, taken from one sequence
+//! when it is written: a pull asks for what is newer than the last version it
+//! saw. Times are RFC 3339 text in UTC, as the clients write them, so they
+//! compare as strings.
 
 use anyhow::Result;
 use deadpool_postgres::GenericClient;
 
 const SCHEMA: &str = "
 CREATE SEQUENCE IF NOT EXISTS change_seq;
+CREATE TABLE IF NOT EXISTS users(
+  id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
+  admin BOOLEAN NOT NULL DEFAULT false, created_at TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS users_name ON users(lower(name));
 CREATE TABLE IF NOT EXISTS devices(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL, last_seen TEXT NOT NULL);
+  id TEXT PRIMARY KEY, owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS books(
-  id BIGSERIAL UNIQUE, uid TEXT PRIMARY KEY, rev TEXT NOT NULL, title TEXT NOT NULL, meta JSONB NOT NULL,
-  total BIGINT NOT NULL, has_cover BOOLEAN NOT NULL DEFAULT false, removed BOOLEAN NOT NULL DEFAULT false,
-  published_at TEXT NOT NULL, version BIGINT NOT NULL);
+  id BIGSERIAL UNIQUE, owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, uid TEXT NOT NULL,
+  rev TEXT NOT NULL, title TEXT NOT NULL, meta JSONB NOT NULL, total BIGINT NOT NULL,
+  has_cover BOOLEAN NOT NULL DEFAULT false, removed BOOLEAN NOT NULL DEFAULT false,
+  published_at TEXT NOT NULL, version BIGINT NOT NULL, PRIMARY KEY(owner, uid));
 CREATE TABLE IF NOT EXISTS chapters(
-  uid TEXT NOT NULL, idx BIGINT NOT NULL, title TEXT NOT NULL, first_seq BIGINT NOT NULL, count BIGINT NOT NULL,
-  level BIGINT NOT NULL, view JSONB NOT NULL, PRIMARY KEY(uid, idx));
+  owner BIGINT NOT NULL, uid TEXT NOT NULL, idx BIGINT NOT NULL, title TEXT NOT NULL, first_seq BIGINT NOT NULL,
+  count BIGINT NOT NULL, level BIGINT NOT NULL, view JSONB NOT NULL, PRIMARY KEY(owner, uid, idx),
+  FOREIGN KEY(owner, uid) REFERENCES books ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS segments(
-  uid TEXT NOT NULL, seq BIGINT NOT NULL, chapter BIGINT NOT NULL, raw TEXT NOT NULL, tts TEXT NOT NULL,
-  lang TEXT NOT NULL, PRIMARY KEY(uid, seq));
+  owner BIGINT NOT NULL, uid TEXT NOT NULL, seq BIGINT NOT NULL, chapter BIGINT NOT NULL, raw TEXT NOT NULL,
+  tts TEXT NOT NULL, lang TEXT NOT NULL, PRIMARY KEY(owner, uid, seq),
+  FOREIGN KEY(owner, uid) REFERENCES books ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS progress(
-  uid TEXT PRIMARY KEY, rev TEXT NOT NULL, seq BIGINT NOT NULL, anchor TEXT NOT NULL, device TEXT NOT NULL,
-  at TEXT NOT NULL, version BIGINT NOT NULL);
+  owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, uid TEXT NOT NULL, rev TEXT NOT NULL,
+  seq BIGINT NOT NULL, anchor TEXT NOT NULL, device TEXT NOT NULL, at TEXT NOT NULL, version BIGINT NOT NULL,
+  PRIMARY KEY(owner, uid));
 CREATE TABLE IF NOT EXISTS progress_by_device(
-  uid TEXT NOT NULL, device TEXT NOT NULL, rev TEXT NOT NULL, seq BIGINT NOT NULL, anchor TEXT NOT NULL,
-  at TEXT NOT NULL, PRIMARY KEY(uid, device));
+  owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, uid TEXT NOT NULL, device TEXT NOT NULL,
+  rev TEXT NOT NULL, seq BIGINT NOT NULL, anchor TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(owner, uid, device));
 CREATE TABLE IF NOT EXISTS notes(
-  id TEXT PRIMARY KEY, uid TEXT NOT NULL, rev TEXT NOT NULL, seq BIGINT NOT NULL, anchor TEXT NOT NULL,
-  quote TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, at TEXT NOT NULL,
-  deleted BOOLEAN NOT NULL DEFAULT false, version BIGINT NOT NULL);
+  id TEXT PRIMARY KEY, owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, uid TEXT NOT NULL,
+  rev TEXT NOT NULL, seq BIGINT NOT NULL, anchor TEXT NOT NULL, quote TEXT NOT NULL, note TEXT NOT NULL,
+  created_at TEXT NOT NULL, at TEXT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT false, version BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS rates(
-  uid TEXT PRIMARY KEY, rate DOUBLE PRECISION, at TEXT NOT NULL, version BIGINT NOT NULL);
+  owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, uid TEXT NOT NULL, rate DOUBLE PRECISION,
+  at TEXT NOT NULL, version BIGINT NOT NULL, PRIMARY KEY(owner, uid));
 CREATE TABLE IF NOT EXISTS settings(
-  key TEXT PRIMARY KEY, value JSONB NOT NULL, at TEXT NOT NULL, version BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS books_version ON books(version);
-CREATE INDEX IF NOT EXISTS progress_version ON progress(version);
-CREATE INDEX IF NOT EXISTS notes_version ON notes(version);
-CREATE INDEX IF NOT EXISTS notes_book ON notes(uid, seq);
-CREATE INDEX IF NOT EXISTS rates_version ON rates(version);
-CREATE INDEX IF NOT EXISTS settings_version ON settings(version);
+  owner BIGINT NOT NULL REFERENCES users ON DELETE CASCADE, key TEXT NOT NULL, value JSONB NOT NULL,
+  at TEXT NOT NULL, version BIGINT NOT NULL, PRIMARY KEY(owner, key));
+CREATE INDEX IF NOT EXISTS books_version ON books(owner, version);
+CREATE INDEX IF NOT EXISTS progress_version ON progress(owner, version);
+CREATE INDEX IF NOT EXISTS notes_version ON notes(owner, version);
+CREATE INDEX IF NOT EXISTS notes_book ON notes(owner, uid, seq);
+CREATE INDEX IF NOT EXISTS rates_version ON rates(owner, version);
+CREATE INDEX IF NOT EXISTS settings_version ON settings(owner, version);
+";
+
+/// The tables of the first version, when the cloud had one password and no
+/// users. It never held real data, so they are dropped rather than migrated.
+const DROP_SINGLE_USER: &str = "
+DROP TABLE IF EXISTS devices, books, chapters, segments, progress, progress_by_device, notes, rates, settings;
 ";
 
 pub async fn migrate(db: &tokio_postgres::Client) -> Result<()> {
+    let has_users: bool = db.query_one("SELECT to_regclass('users') IS NOT NULL", &[]).await?.get(0);
+    if !has_users {
+        db.batch_execute(DROP_SINGLE_USER).await?;
+    }
     db.batch_execute(SCHEMA).await?;
     Ok(())
 }

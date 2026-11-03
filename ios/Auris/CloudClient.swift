@@ -34,11 +34,11 @@ final class CloudClient: @unchecked Sendable {
     }()
 
     /// Logs a device in; the token it gets is what every other request carries.
-    static func login(base: URL, password: String, device: String) async throws -> LoginReply {
+    static func login(base: URL, username: String, password: String, device: String) async throws -> LoginReply {
         var req = URLRequest(url: base.appendingPathComponent("api/auth/login"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(["password": password, "device": device])
+        req.httpBody = try JSONEncoder().encode(["username": username, "password": password, "device": device])
         let (data, res) = try await URLSession.shared.data(for: req)
         try check(data, res)
         return try decoder.decode(LoginReply.self, from: data)

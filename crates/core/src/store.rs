@@ -716,6 +716,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Marks everything there is as changed, for a cloud (or an account) that
+    /// has never seen it: positions, notes, the books' own rates and the settings.
+    pub fn mark_all_dirty(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT OR IGNORE INTO sync_dirty SELECT 'progress', lib, book, '', updated_at FROM progress;
+             INSERT OR IGNORE INTO sync_dirty SELECT 'note', lib, book, uid, created_at FROM notes;
+             INSERT OR IGNORE INTO sync_dirty SELECT 'rate', lib, book, '', '1970-01-01T00:00:00Z' FROM book_rates;
+             INSERT OR IGNORE INTO sync_dirty SELECT 'settings', '', 0, '', '1970-01-01T00:00:00Z' FROM settings;",
+        )?;
+        Ok(())
+    }
+
     /// Clears a mark once pushed, unless it changed again meanwhile.
     pub fn clear_dirty(&self, m: &DirtyMark) -> Result<()> {
         self.conn.execute(

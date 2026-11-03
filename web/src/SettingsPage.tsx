@@ -3,6 +3,8 @@ import {
   api,
   caps,
   type CloudDevice,
+  type CloudUser,
+  type Me,
   type SyncStatus,
   type ConfigPatch,
   type ConfigView,
@@ -17,12 +19,15 @@ import { marksEnabled, setMarksEnabled } from "./HappyPath";
 import { furiganaEnabled, setFuriganaEnabled } from "./prefs";
 import { Icon } from "./icons";
 
-/** On Auris Cloud there is nothing of the desktop's to set up. */
+/** On Auris Cloud there is nothing of the desktop's to set up; there are accounts instead. */
 const CLOUD_SECTIONS = [
+  { id: "account", label: "账号" },
   { id: "voice", label: "朗读与声音" },
   { id: "reading", label: "阅读" },
   { id: "devices", label: "设备" },
 ];
+
+const ADMIN_SECTIONS = [...CLOUD_SECTIONS, { id: "users", label: "用户管理" }];
 
 const DESKTOP_SECTIONS = [
   { id: "voice", label: "朗读与声音" },
@@ -65,9 +70,14 @@ export function SettingsPage({
   const [active, setActive] = useState("voice");
   const mainRef = useRef<HTMLDivElement>(null);
 
+  const [me, setMe] = useState<Me | null>(null);
+
   useEffect(() => {
     if (caps.desktop) api.config().then(setCfg, (e: Error) => setError(e.message));
+    else api.me().then(setMe, (e: Error) => setError(e.message));
   }, []);
+
+  const sections = caps.desktop ? DESKTOP_SECTIONS : me?.admin ? ADMIN_SECTIONS : CLOUD_SECTIONS;
 
   useEffect(() => {
     if (!toast) return;
@@ -115,7 +125,7 @@ export function SettingsPage({
         <h1>设置</h1>
       </header>
       <nav className="settings-nav" aria-label="设置分类">
-        {(caps.desktop ? DESKTOP_SECTIONS : CLOUD_SECTIONS).map((s) => (
+        {sections.map((s) => (
           <button key={s.id} className={active === s.id ? "side-item on" : "side-item"} onClick={() => jump(s.id)}>
             <span className="side-label">{s.label}</span>
           </button>
@@ -130,7 +140,13 @@ export function SettingsPage({
         )}
         {error && <div className="banner err">无法读取设置：{error}</div>}
 
-        <Section id="voice" title="朗读与声音" desc="每句话按它的语言选声音。改动立即生效。">
+        {!caps.desktop && (
+          <Section id="account" title="账号">
+            <CloudAccount me={me} onToast={setToast} />
+          </Section>
+        )}
+
+        <Section id="voice" title="朗读与声音" desc="每句话按它的语言选声音。改动立即生效，并同步到你的其他设备。">
           {settings ? (
             <VoiceSettings settings={settings} onChange={onSettingsChange} onBeforePreview={onBeforePreview} onError={setToast} />
           ) : (
@@ -143,8 +159,14 @@ export function SettingsPage({
         </Section>
 
         {!caps.desktop && (
-          <Section id="devices" title="设备" desc="登录过 Auris Cloud 的设备。退出一台设备后，它要重新输入密码才能再用。">
+          <Section id="devices" title="设备" desc="用你的账号登录过的设备。退出一台设备后，它要重新输入密码才能再用。">
             <CloudDevices onToast={setToast} />
+          </Section>
+        )}
+
+        {me?.admin && (
+          <Section id="users" title="用户管理" desc="每个用户有自己的书架、进度和笔记，互相看不到。没有公开注册，账号只能在这里创建。">
+            <CloudUsers me={me} onToast={setToast} />
           </Section>
         )}
 
@@ -217,9 +239,9 @@ function ago(at: string): string {
 /** The desktop app's link to Auris Cloud: log in, see how it is going, log out. */
 function CloudSync({ onToast }: { onToast: (m: string) => void }) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
-  const [url, setUrl] = useState("https://auris.forgotway.com");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [device, setDevice] = useState("Windows 台式机");
+  const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -236,7 +258,7 @@ function CloudSync({ onToast }: { onToast: (m: string) => void }) {
   const login = async () => {
     setBusy(true);
     try {
-      setStatus(await api.syncLogin(url.trim(), password, device.trim()));
+      setStatus(await api.syncLogin(url.trim(), username.trim(), password, "Windows 上的 Auris"));
       setPassword("");
       onToast("已登录，开始同步");
     } catch (e) {
@@ -256,17 +278,20 @@ function CloudSync({ onToast }: { onToast: (m: string) => void }) {
   if (!status.url) {
     return (
       <>
-        <Row label="地址">
-          <input value={url} onChange={(e) => setUrl(e.target.value)} />
+        <Row label="用户名">
+          <input value={username} autoComplete="username" onChange={(e) => setUsername(e.target.value)} />
         </Row>
-        <Row label="密码" hint="Auris Cloud 的密码">
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <Row label="密码">
+          <input type="password" value={password} autoComplete="current-password" onChange={(e) => setPassword(e.target.value)} />
         </Row>
-        <Row label="设备名称" hint="在其他设备的设备列表里显示">
-          <input value={device} onChange={(e) => setDevice(e.target.value)} />
-        </Row>
+        <details className="set-more">
+          <summary>服务器地址</summary>
+          <Row label="地址" hint="一般不用改">
+            <input value={url} placeholder={status.default_url} onChange={(e) => setUrl(e.target.value)} />
+          </Row>
+        </details>
         <div className="set-row">
-          <button className="btn" disabled={busy || !password || !url} onClick={() => void login()}>
+          <button className="btn" disabled={busy || !username.trim() || !password} onClick={() => void login()}>
             {busy ? "登录中…" : "登录并开始同步"}
           </button>
         </div>
@@ -279,7 +304,7 @@ function CloudSync({ onToast }: { onToast: (m: string) => void }) {
   else state = "正在同步…";
   return (
     <>
-      <Row label="云端" hint={status.url}>
+      <Row label={status.user ? `已登录：${status.user}` : "已登录"} hint={status.url === status.default_url ? undefined : status.url}>
         <Status ok={!status.error && status.last_ok !== null} text={status.error ? "出错" : status.last_ok ? "已连接" : "连接中"} />
       </Row>
       <Row label="状态" hint={status.pending > 0 ? `${status.pending} 处改动等待上传` : undefined}>
@@ -293,6 +318,145 @@ function CloudSync({ onToast }: { onToast: (m: string) => void }) {
           退出云同步
         </button>
       </div>
+    </>
+  );
+}
+
+/** On the cloud: who is logged in here, their password, logging out. */
+function CloudAccount({ me, onToast }: { me: Me | null; onToast: (m: string) => void }) {
+  const [old, setOld] = useState("");
+  const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const change = async () => {
+    setBusy(true);
+    try {
+      await api.changePassword(old, next);
+      setOld("");
+      setNext("");
+      onToast("密码已修改");
+    } catch (e) {
+      onToast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = () =>
+    void api.logout().finally(() => {
+      window.location.hash = "#/";
+      window.location.reload();
+    });
+
+  return (
+    <>
+      <Row label="用户名" hint={me?.admin ? "管理员" : undefined}>
+        <span>{me?.name ?? "…"}</span>
+      </Row>
+      <details className="set-more">
+        <summary>修改密码</summary>
+        <Row label="原密码">
+          <input type="password" autoComplete="current-password" value={old} onChange={(e) => setOld(e.target.value)} />
+        </Row>
+        <Row label="新密码" hint="至少 8 位">
+          <input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+        </Row>
+        <div className="set-row">
+          <button className="btn" disabled={busy || !old || next.length < 8} onClick={() => void change()}>
+            修改密码
+          </button>
+        </div>
+      </details>
+      <div className="set-row">
+        <button className="btn-text" onClick={logout}>
+          退出登录
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** On the cloud, for admins: every account; make, reset and delete them. */
+function CloudUsers({ me, onToast }: { me: Me; onToast: (m: string) => void }) {
+  const [users, setUsers] = useState<CloudUser[] | null>(null);
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [admin, setAdmin] = useState(false);
+  const load = () => api.users().then(setUsers, (e: Error) => onToast(e.message));
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const add = async () => {
+    try {
+      await api.addUser(name.trim(), password, admin);
+      onToast(`已创建 ${name.trim()}`);
+      setName("");
+      setPassword("");
+      setAdmin(false);
+      void load();
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+
+  const reset = async (u: CloudUser) => {
+    const pw = window.prompt(`给 ${u.name} 设一个新密码（至少 8 位）。他的其他设备会被退出登录。`);
+    if (!pw) return;
+    try {
+      await api.editUser(u.id, { password: pw });
+      onToast(`已重置 ${u.name} 的密码`);
+      void load();
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+
+  const remove = async (u: CloudUser) => {
+    if (!window.confirm(`删除 ${u.name}？他的书架、进度和笔记都会一起删除，不能恢复。`)) return;
+    try {
+      await api.removeUser(u.id);
+      onToast(`已删除 ${u.name}`);
+      void load();
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+
+  if (!users) return <p className="muted small">加载中…</p>;
+  return (
+    <>
+      {users.map((u) => (
+        <Row key={u.id} label={u.id === me.id ? `${u.name}（你）` : u.name} hint={`${u.admin ? "管理员 · " : ""}${u.books} 本书 · ${u.devices} 台设备`}>
+          <div className="row-actions">
+            <button className="btn-text" onClick={() => void reset(u)}>
+              重置密码
+            </button>
+            {u.id !== me.id && (
+              <button className="btn-text danger" onClick={() => void remove(u)}>
+                删除
+              </button>
+            )}
+          </div>
+        </Row>
+      ))}
+      <details className="set-more">
+        <summary>新建用户</summary>
+        <Row label="用户名">
+          <input value={name} onChange={(e) => setName(e.target.value)} />
+        </Row>
+        <Row label="密码" hint="至少 8 位，告诉对方后让他自己修改">
+          <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        </Row>
+        <Row label="管理员" hint="能管理所有用户">
+          <Toggle checked={admin} onChange={setAdmin} />
+        </Row>
+        <div className="set-row">
+          <button className="btn" disabled={!name.trim() || password.length < 8} onClick={() => void add()}>
+            创建
+          </button>
+        </div>
+      </details>
     </>
   );
 }

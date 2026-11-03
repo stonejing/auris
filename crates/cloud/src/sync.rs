@@ -1,5 +1,6 @@
 //! The sync API (docs/sync-design.md §4): the desktop app publishes books,
-//! every device pushes its changes and pulls everyone else's.
+//! every device pushes its changes and pulls everyone else's — always within
+//! one user's own things.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -10,27 +11,30 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use deadpool_postgres::GenericClient;
 use serde::Deserialize;
 use serde_json::Value;
-use deadpool_postgres::GenericClient;
 use tokio_stream::StreamExt as _;
 
 use crate::auth::Device;
+use crate::books::cover_path;
 use crate::{ApiError, ApiResult, Cloud, S, db};
 
-pub async fn shelf(State(c): S) -> ApiResult<Vec<ShelfEntry>> {
-    let rows = c.client().await?.query("SELECT uid, rev, has_cover FROM books WHERE NOT removed", &[]).await?;
+type Me = Extension<Device>;
+
+pub async fn shelf(State(c): S, Extension(d): Me) -> ApiResult<Vec<ShelfEntry>> {
+    let rows = c.client().await?.query("SELECT uid, rev, has_cover FROM books WHERE owner = $1 AND NOT removed", &[&d.owner]).await?;
     Ok(Json(rows.iter().map(|r| ShelfEntry { uid: r.get(0), rev: r.get(1), has_cover: r.get(2) }).collect()))
 }
 
 /// Places found again by their sentence's text; left where they were if it is gone.
-const MOVE: &str = "SET seq = COALESCE((SELECT s.seq FROM segments s WHERE s.uid = t.uid AND s.raw = t.anchor
-                                        ORDER BY abs(s.seq - t.seq) LIMIT 1), t.seq), rev = $2";
+const MOVE: &str = "SET seq = COALESCE((SELECT s.seq FROM segments s WHERE s.owner = t.owner AND s.uid = t.uid AND s.raw = t.anchor
+                                        ORDER BY abs(s.seq - t.seq) LIMIT 1), t.seq), rev = $3";
 
 /// Replaces a book's text with a new rev. Positions and notes made against
 /// another rev move to the same sentence in this one.
-pub async fn publish(State(c): S, Path(uid): Path<String>, Json(b): Json<PublishBook>) -> Result<StatusCode, ApiError> {
-    if b.uid != uid || uid.is_empty() || b.rev.is_empty() {
+pub async fn publish(State(c): S, Extension(d): Me, Path(uid): Path<String>, Json(b): Json<PublishBook>) -> Result<StatusCode, ApiError> {
+    if b.uid != uid || uid.is_empty() || b.rev.is_empty() || !safe_uid(&uid) {
         return Err(ApiError::unprocessable("uid or rev missing"));
     }
     let started = std::time::Instant::now();
@@ -40,17 +44,18 @@ pub async fn publish(State(c): S, Path(uid): Path<String>, Json(b): Json<Publish
     let version = db::next_version(&tx).await?;
     let total = b.segments.iter().map(|s| s.seq + 1).max().unwrap_or(0);
     tx.execute(
-        "INSERT INTO books (uid, rev, title, meta, total, published_at, version) VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (uid) DO UPDATE SET rev = $2, title = $3, meta = $4, total = $5, published_at = $6, version = $7, removed = false",
-        &[&uid, &b.rev, &b.meta.title, &serde_json::to_value(&b.meta)?, &total, &db::now(), &version],
+        "INSERT INTO books (owner, uid, rev, title, meta, total, published_at, version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (owner, uid) DO UPDATE SET rev = $3, title = $4, meta = $5, total = $6, published_at = $7, version = $8,
+           removed = false",
+        &[&d.owner, &uid, &b.rev, &b.meta.title, &serde_json::to_value(&b.meta)?, &total, &db::now(), &version],
     )
     .await?;
-    tx.execute("DELETE FROM chapters WHERE uid = $1", &[&uid]).await?;
-    tx.execute("DELETE FROM segments WHERE uid = $1", &[&uid]).await?;
+    tx.execute("DELETE FROM chapters WHERE owner = $1 AND uid = $2", &[&d.owner, &uid]).await?;
+    tx.execute("DELETE FROM segments WHERE owner = $1 AND uid = $2", &[&d.owner, &uid]).await?;
     for ch in &b.chapters {
         tx.execute(
-            "INSERT INTO chapters VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[&uid, &ch.idx, &ch.title, &ch.first_seq, &ch.count, &ch.level, &ch.view],
+            "INSERT INTO chapters VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[&d.owner, &uid, &ch.idx, &ch.title, &ch.first_seq, &ch.count, &ch.level, &ch.view],
         )
         .await?;
     }
@@ -60,20 +65,23 @@ pub async fn publish(State(c): S, Path(uid): Path<String>, Json(b): Json<Publish
     let ttss: Vec<&str> = seg.iter().map(|s| s.tts.as_str()).collect();
     let langs: Vec<&str> = seg.iter().map(|s| s.lang.as_str()).collect();
     tx.execute(
-        "INSERT INTO segments (uid, seq, chapter, raw, tts, lang)
-         SELECT $1::text, * FROM UNNEST($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::text[])",
-        &[&uid, &seqs, &chapters, &raws, &ttss, &langs],
+        "INSERT INTO segments (owner, uid, seq, chapter, raw, tts, lang)
+         SELECT $1::bigint, $2::text, * FROM UNNEST($3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[])",
+        &[&d.owner, &uid, &seqs, &chapters, &raws, &ttss, &langs],
     )
     .await?;
     let moved = tx
-        .execute(&format!("UPDATE progress t {MOVE}, version = $3 WHERE uid = $1 AND rev <> $2"), &[&uid, &b.rev, &version])
+        .execute(&format!("UPDATE progress t {MOVE}, version = $4 WHERE owner = $1 AND uid = $2 AND rev <> $3"), &[&d.owner, &uid, &b.rev, &version])
         .await?;
-    tx.execute(&format!("UPDATE notes t {MOVE}, version = $3 WHERE uid = $1 AND rev <> $2"), &[&uid, &b.rev, &version]).await?;
-    tx.execute(&format!("UPDATE progress_by_device t {MOVE} WHERE uid = $1 AND rev <> $2"), &[&uid, &b.rev]).await?;
+    tx.execute(&format!("UPDATE notes t {MOVE}, version = $4 WHERE owner = $1 AND uid = $2 AND rev <> $3"), &[&d.owner, &uid, &b.rev, &version])
+        .await?;
+    tx.execute(&format!("UPDATE progress_by_device t {MOVE} WHERE owner = $1 AND uid = $2 AND rev <> $3"), &[&d.owner, &uid, &b.rev])
+        .await?;
     tx.commit().await?;
-    c.notify(version);
+    c.notify(d.owner, version);
     tracing::info!(
-        "published {} ({} sentences, rev {}, {moved} position moved) in {:?}",
+        "user {}: published {} ({} sentences, rev {}, {moved} position moved) in {:?}",
+        d.owner,
         b.meta.title,
         seg.len(),
         b.rev,
@@ -82,55 +90,68 @@ pub async fn publish(State(c): S, Path(uid): Path<String>, Json(b): Json<Publish
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Calibre's uuids; anything else could name a path.
+fn safe_uid(uid: &str) -> bool {
+    uid.len() <= 64 && uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Takes a book off the shelf; positions and notes are kept for if it comes back.
-pub async fn unpublish(State(c): S, Path(uid): Path<String>) -> Result<StatusCode, ApiError> {
+pub async fn unpublish(State(c): S, Extension(d): Me, Path(uid): Path<String>) -> Result<StatusCode, ApiError> {
     let _w = c.write.lock().await;
     let mut client = c.client().await?;
     let tx = client.transaction().await?;
     let version = db::next_version(&tx).await?;
-    let gone = tx.execute("UPDATE books SET removed = true, version = $2 WHERE uid = $1 AND NOT removed", &[&uid, &version]).await?;
+    let gone = tx
+        .execute("UPDATE books SET removed = true, version = $3 WHERE owner = $1 AND uid = $2 AND NOT removed", &[&d.owner, &uid, &version])
+        .await?;
     tx.commit().await?;
     if gone == 0 {
         return Err(ApiError::not_found("book not found"));
     }
-    c.notify(version);
+    c.notify(d.owner, version);
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn put_cover(State(c): S, Path(uid): Path<String>, body: Bytes) -> Result<StatusCode, ApiError> {
+pub async fn put_cover(State(c): S, Extension(d): Me, Path(uid): Path<String>, body: Bytes) -> Result<StatusCode, ApiError> {
     if body.is_empty() || body.len() > 10 << 20 {
         return Err(ApiError::unprocessable("cover must be a JPEG under 10 MB"));
     }
     let db = c.client().await?;
-    let known: bool = db.query_one("SELECT EXISTS(SELECT 1 FROM books WHERE uid = $1)", &[&uid]).await?.get(0);
-    if !known || !uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    let known: bool = db.query_one("SELECT EXISTS(SELECT 1 FROM books WHERE owner = $1 AND uid = $2)", &[&d.owner, &uid]).await?.get(0);
+    if !known || !safe_uid(&uid) {
         return Err(ApiError::not_found("book not found"));
     }
-    let path = c.media.join("covers").join(format!("{uid}.jpg"));
+    let path = c.media.join(cover_path(d.owner, &uid));
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
     let tmp = path.with_extension("jpg.tmp");
     tokio::fs::write(&tmp, &body).await?;
     tokio::fs::rename(&tmp, &path).await?;
-    db.execute("UPDATE books SET has_cover = true WHERE uid = $1", &[&uid]).await?;
+    db.execute("UPDATE books SET has_cover = true WHERE owner = $1 AND uid = $2", &[&d.owner, &uid]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn push(State(c): S, Extension(d): Extension<Device>, Json(p): Json<Push>) -> Result<StatusCode, ApiError> {
+pub async fn push(State(c): S, Extension(d): Me, Json(p): Json<Push>) -> Result<StatusCode, ApiError> {
     apply(&c, &d, p.changes).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The book's current rev, if it is on the shelf.
-async fn rev_of(tx: &impl GenericClient, uid: &str) -> Result<Option<String>, ApiError> {
-    Ok(tx.query_opt("SELECT rev FROM books WHERE uid = $1", &[&uid]).await?.map(|r| r.get(0)))
+/// The book's current rev, if it is on the user's shelf.
+async fn rev_of(tx: &impl GenericClient, owner: i64, uid: &str) -> Result<Option<String>, ApiError> {
+    Ok(tx.query_opt("SELECT rev FROM books WHERE owner = $1 AND uid = $2", &[&owner, &uid]).await?.map(|r| r.get(0)))
 }
 
 /// Where a place made against `rev` is in the book's current rev.
-async fn seq_now(tx: &impl GenericClient, uid: &str, rev: &str, current: &str, seq: i64, anchor: &str) -> Result<i64, ApiError> {
+async fn seq_now(tx: &impl GenericClient, owner: i64, uid: &str, rev: &str, current: &str, seq: i64, anchor: &str) -> Result<i64, ApiError> {
     if rev == current || anchor.is_empty() {
         return Ok(seq);
     }
     let found = tx
-        .query_opt("SELECT seq FROM segments WHERE uid = $1 AND raw = $2 ORDER BY abs(seq - $3) LIMIT 1", &[&uid, &anchor, &seq])
+        .query_opt(
+            "SELECT seq FROM segments WHERE owner = $1 AND uid = $2 AND raw = $3 ORDER BY abs(seq - $4) LIMIT 1",
+            &[&owner, &uid, &anchor, &seq],
+        )
         .await?;
     Ok(found.map(|r| r.get(0)).unwrap_or(seq))
 }
@@ -141,6 +162,7 @@ pub async fn apply(c: &Cloud, d: &Device, changes: Vec<Change>) -> Result<(), Ap
     if changes.is_empty() {
         return Ok(());
     }
+    let owner = d.owner;
     let _w = c.write.lock().await;
     let mut client = c.client().await?;
     let tx = client.transaction().await?;
@@ -150,52 +172,53 @@ pub async fn apply(c: &Cloud, d: &Device, changes: Vec<Change>) -> Result<(), Ap
         last = version;
         match change {
             Change::Progress { uid, rev, seq, anchor, at, .. } => {
-                let Some(current) = rev_of(&tx, &uid).await? else { continue };
-                let seq = seq_now(&tx, &uid, &rev, &current, seq, &anchor).await?;
+                let Some(current) = rev_of(&tx, owner, &uid).await? else { continue };
+                let seq = seq_now(&tx, owner, &uid, &rev, &current, seq, &anchor).await?;
                 let at = db::clamp(&at);
                 tx.execute(
-                    "INSERT INTO progress_by_device VALUES ($1, $2, $3, $4, $5, $6)
-                     ON CONFLICT (uid, device) DO UPDATE SET rev = $3, seq = $4, anchor = $5, at = $6
+                    "INSERT INTO progress_by_device VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (owner, uid, device) DO UPDATE SET rev = $4, seq = $5, anchor = $6, at = $7
                      WHERE progress_by_device.at < EXCLUDED.at",
-                    &[&uid, &d.id, &current, &seq, &anchor, &at],
+                    &[&owner, &uid, &d.id, &current, &seq, &anchor, &at],
                 )
                 .await?;
                 tx.execute(
-                    "INSERT INTO progress VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (uid) DO UPDATE SET rev = $2, seq = $3, anchor = $4, device = $5, at = $6, version = $7
+                    "INSERT INTO progress VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     ON CONFLICT (owner, uid) DO UPDATE SET rev = $3, seq = $4, anchor = $5, device = $6, at = $7, version = $8
                      WHERE progress.at < EXCLUDED.at",
-                    &[&uid, &current, &seq, &anchor, &d.id, &at, &version],
+                    &[&owner, &uid, &current, &seq, &anchor, &d.id, &at, &version],
                 )
                 .await?;
             }
             Change::Note { id, uid, rev, seq, anchor, quote, note, created_at, at, deleted } => {
-                let Some(current) = rev_of(&tx, &uid).await? else { continue };
-                let seq = seq_now(&tx, &uid, &rev, &current, seq, &anchor).await?;
+                let Some(current) = rev_of(&tx, owner, &uid).await? else { continue };
+                let seq = seq_now(&tx, owner, &uid, &rev, &current, seq, &anchor).await?;
+                // A note id belongs to whoever wrote it first: another user's id is left alone.
                 tx.execute(
-                    "INSERT INTO notes VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                     ON CONFLICT (id) DO UPDATE SET rev = $3, seq = $4, anchor = $5, quote = $6, note = $7, at = $9,
-                       deleted = $10, version = $11
-                     WHERE notes.at < EXCLUDED.at",
-                    &[&id, &uid, &current, &seq, &anchor, &quote, &note, &created_at, &db::clamp(&at), &deleted, &version],
+                    "INSERT INTO notes VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     ON CONFLICT (id) DO UPDATE SET rev = $4, seq = $5, anchor = $6, quote = $7, note = $8, at = $10,
+                       deleted = $11, version = $12
+                     WHERE notes.owner = EXCLUDED.owner AND notes.at < EXCLUDED.at",
+                    &[&id, &owner, &uid, &current, &seq, &anchor, &quote, &note, &created_at, &db::clamp(&at), &deleted, &version],
                 )
                 .await?;
             }
             Change::Rate { uid, rate, at } => {
-                if rev_of(&tx, &uid).await?.is_none() {
+                if rev_of(&tx, owner, &uid).await?.is_none() {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO rates VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (uid) DO UPDATE SET rate = $2, at = $3, version = $4 WHERE rates.at < EXCLUDED.at",
-                    &[&uid, &rate, &db::clamp(&at), &version],
+                    "INSERT INTO rates VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (owner, uid) DO UPDATE SET rate = $3, at = $4, version = $5 WHERE rates.at < EXCLUDED.at",
+                    &[&owner, &uid, &rate, &db::clamp(&at), &version],
                 )
                 .await?;
             }
             Change::Setting { key, value, at } => {
                 tx.execute(
-                    "INSERT INTO settings VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (key) DO UPDATE SET value = $2, at = $3, version = $4 WHERE settings.at < EXCLUDED.at",
-                    &[&key, &value, &db::clamp(&at), &version],
+                    "INSERT INTO settings VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (owner, key) DO UPDATE SET value = $3, at = $4, version = $5 WHERE settings.at < EXCLUDED.at",
+                    &[&owner, &key, &value, &db::clamp(&at), &version],
                 )
                 .await?;
             }
@@ -204,7 +227,7 @@ pub async fn apply(c: &Cloud, d: &Device, changes: Vec<Change>) -> Result<(), Ap
         }
     }
     tx.commit().await?;
-    c.notify(last);
+    c.notify(owner, last);
     Ok(())
 }
 
@@ -215,12 +238,12 @@ pub struct Since {
     limit: Option<i64>,
 }
 
-/// Everything written after `since`, in the order it was written.
-pub async fn changes(State(c): S, Query(q): Query<Since>) -> ApiResult<Changes> {
+/// Everything of this user's written after `since`, in the order it was written.
+pub async fn changes(State(c): S, Extension(d): Me, Query(q): Query<Since>) -> ApiResult<Changes> {
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let db = c.client().await?;
-    let page = |sql: &str| format!("{sql} WHERE version > $1 ORDER BY version LIMIT $2");
-    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&q.since, &limit];
+    let page = |sql: &str| format!("{sql} WHERE owner = $1 AND version > $2 ORDER BY version LIMIT $3");
+    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&d.owner, &q.since, &limit];
     let mut out: Vec<(i64, Change)> = Vec::new();
     for r in db.query(&page("SELECT version, uid, rev, seq, anchor, device, at FROM progress"), &args).await? {
         let change = Change::Progress {
@@ -266,10 +289,17 @@ pub async fn changes(State(c): S, Query(q): Query<Since>) -> ApiResult<Changes> 
     Ok(Json(Changes { changes: out.into_iter().map(|(_, c)| c).collect(), cursor, more }))
 }
 
-/// Server-sent events: `changed` whenever something new is committed, so an
-/// open client pulls right away instead of on its next round.
-pub async fn events(State(c): S) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+/// Server-sent events: `changed` whenever something of this user's is
+/// committed, so an open client pulls right away instead of on its next round.
+pub async fn events(State(c): S, Extension(d): Me) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let owner = d.owner;
     let stream = tokio_stream::wrappers::BroadcastStream::new(c.changed.subscribe())
-        .map(|v| Ok(Event::default().event("changed").data(v.map(|v| v.to_string()).unwrap_or_default())));
+        .filter_map(move |v| match v {
+            Ok((o, version)) if o == owner => Some(version.to_string()),
+            Ok(_) => None,
+            // Fell behind: tell the client to pull anyway.
+            Err(_) => Some(String::new()),
+        })
+        .map(|data| Ok(Event::default().event("changed").data(data)));
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)))
 }

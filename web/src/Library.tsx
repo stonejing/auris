@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { api, caps, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
+import { api, asset, caps, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
 import { Icon } from "./icons";
 
 /** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `lib:main`, `series:牛津通识读本`). */
@@ -393,7 +393,7 @@ function Sidebar({
   return (
     <nav className="sidebar" aria-label="书库导航">
       <div className="brand">
-        <img src="/favicon.svg" alt="" width={26} height={26} />
+        <img src={asset("favicon.svg")} alt="" width={26} height={26} />
         Auris
       </div>
       <div className="side-scroll">

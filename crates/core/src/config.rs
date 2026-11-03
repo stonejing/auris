@@ -36,6 +36,9 @@ pub struct Config {
 pub struct CloudConfig {
     pub url: String,
     pub token: String,
+    /// The account this device is logged in as.
+    #[serde(default)]
+    pub user: String,
 }
 
 impl std::fmt::Debug for CloudConfig {

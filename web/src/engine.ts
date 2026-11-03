@@ -1,4 +1,4 @@
-import { api, type ChapterInfo, type ChapterView, type Clip, type Lang, type Outline, type WordSpan } from "./api";
+import { api, apiFetch, type ChapterInfo, type ChapterView, type Clip, type Lang, type Outline, type WordSpan } from "./api";
 
 /** Stop after a deadline, or when playback leaves the given chapter. */
 export type Sleep = null | { kind: "time"; until: number } | { kind: "chapter"; chapter: number };
@@ -168,7 +168,7 @@ export class Engine {
       if (next === null || token !== this.token) return;
       // Warm the HTTP cache too, so the audio element starts instantly.
       const clip = this.clip(next);
-      const warmed = clip.then((c) => fetch(c.url));
+      const warmed = clip.then((c) => apiFetch(c.url));
       if (lark) {
         try {
           await warmed;

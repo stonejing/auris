@@ -901,26 +901,115 @@ span.toc-caret {
 
 /* ---------- Auris Cloud login ---------- */
 
-.login {
+.login-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background:
+    radial-gradient(1200px 600px at 10% -10%, var(--accent-soft), transparent 60%),
+    radial-gradient(900px 500px at 110% 110%, var(--highlight), transparent 55%),
+    var(--bg);
+}
+
+.login-card {
+  width: min(380px, 100%);
+  padding: 36px 32px 28px;
+  border-radius: 20px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+
+.login-logo {
+  border-radius: 14px;
+  box-shadow: 0 4px 14px rgba(180, 83, 42, 0.35);
+}
+
+.login-card h1 {
+  margin: 14px 0 4px;
+  font-family: var(--serif);
+  font-size: 28px;
+  letter-spacing: 0.02em;
+}
+
+.login-sub {
+  margin: 0 0 24px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.login-card form {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  width: min(320px, 100%);
-  color: var(--text);
   text-align: left;
 }
 
-.login .brand {
-  justify-content: center;
+.login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
 }
 
-.login input {
-  padding: 8px 10px;
-  border-radius: 8px;
+.login-field input {
+  padding: 11px 12px;
+  border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--bg);
   color: var(--text);
   font: inherit;
+  font-size: 15px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.login-field input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.login-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(200, 50, 40, 0.1);
+  color: #c0392b;
+  font-size: 13px;
+}
+
+.login-submit {
+  margin-top: 6px;
+  padding: 12px;
+  border: none;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 0.15s, opacity 0.15s;
+}
+
+.login-submit:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.login-submit:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.login-foot {
+  margin: 20px 0 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 /* ---------- reading actions & notes ---------- */
@@ -1440,6 +1529,47 @@ span.toc-caret {
 
 .set-row:last-child {
   border-bottom: 0;
+}
+
+/* A part of a settings card that is folded away until asked for. */
+.set-more {
+  border-bottom: 1px solid var(--line);
+}
+
+.set-more:last-child {
+  border-bottom: 0;
+}
+
+.set-more > summary {
+  padding: 12px 0;
+  font-size: 14px;
+  color: var(--accent);
+  cursor: pointer;
+  list-style: none;
+}
+
+.set-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.set-more > summary::before {
+  content: "›";
+  display: inline-block;
+  width: 14px;
+  transition: transform 0.15s;
+}
+
+.set-more[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.set-more .set-row:last-child {
+  border-bottom: 0;
+}
+
+.row-actions {
+  display: flex;
+  gap: 12px;
 }
 
 .set-label {

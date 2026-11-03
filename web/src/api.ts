@@ -344,12 +344,35 @@ export interface Capabilities {
   login: boolean;
 }
 
+/**
+ * Where the API is. Empty for the desktop app, which serves this page itself;
+ * the cloud build (`npm run build:cloud`) is served from Cloudflare Pages and
+ * talks to Auris Cloud on its own domain, sending the login cookie along.
+ */
+const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
+
 /** Set once at startup (see main.tsx), before anything renders. */
-export let caps: Capabilities = { kind: "desktop", desktop: true, login: false };
+export let caps: Capabilities = API_BASE
+  ? { kind: "cloud", desktop: false, login: true }
+  : { kind: "desktop", desktop: true, login: false };
+const CREDENTIALS: RequestCredentials = API_BASE ? "include" : "same-origin";
+
+/** An address the API gives (`/api/…`), as this page has to ask for it. */
+export function apiUrl(path: string): string {
+  return path.startsWith("/api/") ? API_BASE + path : path;
+}
+
+/** `fetch` for the API's own addresses, with the login cookie. */
+export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  return fetch(apiUrl(path), { credentials: CREDENTIALS, ...init });
+}
+
+/** Files of this page (the logo), wherever the build is served from. */
+export const asset = (name: string) => `${import.meta.env.BASE_URL}${name}`;
 
 export async function loadCaps(): Promise<Capabilities> {
   try {
-    const res = await fetch("/api/capabilities");
+    const res = await apiFetch("/api/capabilities");
     // An older desktop app has no such route: it is the desktop.
     if (res.ok) caps = (await res.json()) as Capabilities;
   } catch {
@@ -358,10 +381,31 @@ export async function loadCaps(): Promise<Capabilities> {
   return caps;
 }
 
+/** The user this browser is logged in as, on the cloud. */
+export interface Me {
+  id: number;
+  name: string;
+  admin: boolean;
+}
+
+/** An account, as an admin sees it. */
+export interface CloudUser {
+  id: number;
+  name: string;
+  admin: boolean;
+  created_at: string;
+  books: number;
+  devices: number;
+}
+
 /** The desktop app's link to Auris Cloud. */
 export interface SyncStatus {
   /** The cloud's address while logged in, else null. */
   url: string | null;
+  /** Who this desktop is logged in as. */
+  user: string | null;
+  /** Where the cloud is unless changed. */
+  default_url: string;
   last_ok: string | null;
   error: string | null;
   books: number;
@@ -386,7 +430,7 @@ export function serverDown(e: unknown): boolean {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api${path}`, init);
+  const res = await apiFetch(`/api${path}`, init);
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
     let explained = false;
@@ -420,11 +464,11 @@ function send<T>(method: string, path: string, body: unknown): Promise<T> {
 export const api = {
   books: () => request<Book[]>("/books"),
   book: (key: string) => request<BookDetail>(`/books/${key}`),
-  coverUrl: (key: string) => `/api/books/${key}/cover`,
-  imageUrl: (key: string, path: string) => `/api/books/${key}/image?path=${encodeURIComponent(path)}`,
+  coverUrl: (key: string) => apiUrl(`/api/books/${key}/cover`),
+  imageUrl: (key: string, path: string) => apiUrl(`/api/books/${key}/image?path=${encodeURIComponent(path)}`),
   outline: (key: string) => request<Outline>(`/books/${key}/outline`),
   chapter: (key: string, idx: number) => request<ChapterView>(`/books/${key}/chapters/${idx}`),
-  clip: (key: string, seq: number) => request<Clip>(`/books/${key}/tts/${seq}`),
+  clip: (key: string, seq: number) => request<Clip>(`/books/${key}/tts/${seq}`).then((c) => ({ ...c, url: apiUrl(c.url) })),
   saveProgress: (key: string, seq: number) => put(`/books/${key}/progress`, { seq }),
   saveBookRate: (key: string, rate: number | null) => put(`/books/${key}/rate`, { rate }),
   settings: () => request<SettingsView>("/settings"),
@@ -471,7 +515,7 @@ export const api = {
     request<{ words: HpWord[] }>(`/hp/review?book=${encodeURIComponent(book)}&chapter=${chapter}`),
   papers: () => request<Paper[]>("/papers"),
   paper: (key: string) => request<PaperDetail>(`/papers/${key}`),
-  paperPdfUrl: (key: string) => `/api/papers/${key}/pdf`,
+  paperPdfUrl: (key: string) => apiUrl(`/api/papers/${key}/pdf`),
   savePaperPage: (key: string, page: number) => put(`/papers/${key}/progress`, { page }),
   paperNotes: (key: string) => request<PaperNote[]>(`/papers/${key}/notes`),
   addPaperNote: (key: string, n: { page: number; quote: string; note: string }) => send<PaperNote>("POST", `/papers/${key}/notes`, n),
@@ -498,7 +542,7 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ voice, lang }),
-    }),
+    }).then((r) => ({ url: apiUrl(r.url) })),
   clearAudio: () => request<Cleared>("/cache/audio", { method: "DELETE" }),
   rescanLibrary: () => request<void>("/library/rescan", { method: "POST" }),
   libraries: () => request<LibrariesView>("/libraries"),
@@ -506,13 +550,22 @@ export const api = {
   editLibrary: (id: string, edit: { name?: string; path?: string }) => send<LibrariesView>("PATCH", `/libraries/${id}`, edit),
   removeLibrary: (id: string) => request<LibrariesView>(`/libraries/${id}`, { method: "DELETE" }),
   // Auris Cloud, from a browser.
-  login: (password: string, device: string) => send<{ device_id: string }>("POST", "/auth/login", { password, device }),
+  login: (username: string, password: string, device: string) =>
+    send<{ device_id: string }>("POST", "/auth/login", { username, password, device }),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
+  me: () => request<Me>("/auth/me"),
+  changePassword: (old: string, next: string) => send<void>("POST", "/auth/password", { old, new: next }),
   devices: () => request<CloudDevice[]>("/auth/devices"),
   removeDevice: (id: string) => request<void>(`/auth/devices/${id}`, { method: "DELETE" }),
+  // Admins only.
+  users: () => request<CloudUser[]>("/users"),
+  addUser: (username: string, password: string, admin: boolean) => send<void>("POST", "/users", { username, password, admin }),
+  editUser: (id: number, edit: { password?: string; admin?: boolean }) => send<void>("PATCH", `/users/${id}`, edit),
+  removeUser: (id: number) => request<void>(`/users/${id}`, { method: "DELETE" }),
   // The desktop app's sync with the cloud.
   syncStatus: () => request<SyncStatus>("/sync"),
-  syncLogin: (url: string, password: string, device: string) => send<SyncStatus>("POST", "/sync/login", { url, password, device }),
+  syncLogin: (url: string, username: string, password: string, device: string) =>
+    send<SyncStatus>("POST", "/sync/login", { url, username, password, device }),
   syncLogout: () => request<void>("/sync", { method: "DELETE" }),
   syncNow: () => request<void>("/sync/now", { method: "POST" }),
   setCloudShelf: (key: string, wanted: boolean) => put(`/books/${key}/cloud`, { wanted }),

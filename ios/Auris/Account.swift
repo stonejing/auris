@@ -11,11 +11,15 @@ final class Account {
     private(set) var client: CloudClient?
 
     private static let urlKey = "cloudURL"
+    private static let userKey = "cloudUser"
     private static let keychainService = "com.forgotway.auris"
     private static let keychainAccount = "token"
-    static let defaultURL = "https://auris.forgotway.com"
+    /// Auris Cloud's API; only changed for trying another server.
+    static let defaultURL = "https://auris-api.forgotway.com"
 
     var savedURL: String { UserDefaults.standard.string(forKey: Self.urlKey) ?? Self.defaultURL }
+    /// Who is logged in, as they typed it.
+    var username: String { UserDefaults.standard.string(forKey: Self.userKey) ?? "" }
 
     init() {
         if let url = URL(string: savedURL), let token = Self.readToken() {
@@ -23,14 +27,17 @@ final class Account {
         }
     }
 
-    func login(url: String, password: String, device: String) async throws {
-        let trimmed = url.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    func login(username: String, password: String, url: String = Account.defaultURL) async throws {
+        var trimmed = url.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.isEmpty { trimmed = Self.defaultURL }
         guard let base = URL(string: trimmed + "/"), base.scheme == "https" || base.scheme == "http" else {
-            throw CloudError.server("地址要以 https:// 开头")
+            throw CloudError.server("服务器地址要以 https:// 开头")
         }
-        let reply = try await CloudClient.login(base: base, password: password, device: device)
+        let name = username.trimmingCharacters(in: .whitespaces)
+        let reply = try await CloudClient.login(base: base, username: name, password: password, device: Self.deviceName)
         Self.writeToken(reply.token)
         UserDefaults.standard.set(base.absoluteString, forKey: Self.urlKey)
+        UserDefaults.standard.set(name, forKey: Self.userKey)
         client = CloudClient(base: base, token: reply.token)
     }
 

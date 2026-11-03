@@ -390,6 +390,10 @@ fn apply(store: &Store, books: &Books, change: &Change) -> Result<()> {
 pub struct StatusView {
     /// The cloud's address, when logged in.
     url: Option<String>,
+    /// Who this device is logged in as.
+    user: Option<String>,
+    /// Where the cloud is unless changed, for the login form.
+    default_url: &'static str,
     #[serde(flatten)]
     status: SyncStatus,
     /// Changes here not yet pushed.
@@ -397,14 +401,22 @@ pub struct StatusView {
 }
 
 pub async fn status(State(s): S) -> ApiResult<StatusView> {
-    let url = s.cloud.read().unwrap().as_ref().map(|c| c.url.clone());
+    let (url, user) = match s.cloud.read().unwrap().as_ref() {
+        Some(c) => (Some(c.url.clone()), Some(c.user.clone())),
+        None => (None, None),
+    };
     let pending = s.store.lock().unwrap().dirty()?.len();
-    Ok(Json(StatusView { url, status: s.sync_status.lock().unwrap().clone(), pending }))
+    Ok(Json(StatusView { url, user, default_url: DEFAULT_URL, status: s.sync_status.lock().unwrap().clone(), pending }))
 }
+
+/// Where Auris Cloud's API is unless the settings say otherwise.
+pub const DEFAULT_URL: &str = "https://auris-api.forgotway.com";
 
 #[derive(Deserialize)]
 pub struct LoginBody {
+    #[serde(default)]
     url: String,
+    username: String,
     password: String,
     #[serde(default)]
     device: String,
@@ -412,7 +424,10 @@ pub struct LoginBody {
 
 /// Logs this device in to the cloud and keeps its token in `config.json`.
 pub async fn login(State(s): S, Json(b): Json<LoginBody>) -> ApiResult<StatusView> {
-    let url = b.url.trim().trim_end_matches('/').to_string();
+    let url = match b.url.trim().trim_end_matches('/') {
+        "" => DEFAULT_URL.to_string(),
+        u => u.to_string(),
+    };
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(ApiError::unprocessable("地址要以 https:// 开头"));
     }
@@ -423,23 +438,25 @@ pub async fn login(State(s): S, Json(b): Json<LoginBody>) -> ApiResult<StatusVie
     let res = reqwest::Client::new()
         .post(format!("{url}/api/auth/login"))
         .timeout(Duration::from_secs(20))
-        .json(&Login { password: b.password, device })
+        .json(&Login { username: b.username.trim().to_string(), password: b.password, device })
         .send()
         .await
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("连不上 {url}：{e}")))?;
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::unprocessable("密码不对"));
+        return Err(ApiError::unprocessable("用户名或密码不对"));
     }
     if !res.status().is_success() {
         return Err(ApiError(StatusCode::BAD_GATEWAY, format!("Auris Cloud 返回 {}", res.status())));
     }
     let reply: LoginReply = res.json().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("不是 Auris Cloud：{e}")))?;
-    let cloud = CloudConfig { url, token: reply.token };
+    let cloud = CloudConfig { url, token: reply.token, user: b.username.trim().to_string() };
     save_cloud(&s, Some(&cloud))?;
     {
-        // A new cloud starts from the beginning of its history.
+        // A new cloud (or account) starts from the beginning of its history,
+        // and is told everything this device has.
         let store = s.store.lock().unwrap();
         store.set_sync_value("cursor", "0")?;
+        store.mark_all_dirty()?;
     }
     *s.cloud.write().unwrap() = Some(cloud);
     *s.sync_status.lock().unwrap() = SyncStatus::default();

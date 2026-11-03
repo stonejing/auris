@@ -1,21 +1,18 @@
 import { useState } from "react";
-import { api } from "./api";
+import { api, asset } from "./api";
 
-/** A guess at what to call this browser in the list of devices. */
+/** What to call this browser in the list of devices. */
 function deviceName(): string {
   const ua = navigator.userAgent;
-  if (/iPhone/.test(ua)) return "iPhone 浏览器";
-  if (/iPad/.test(ua)) return "iPad 浏览器";
-  if (/Android/.test(ua)) return "Android 浏览器";
-  if (/Mac OS X/.test(ua)) return "Mac 浏览器";
-  if (/Windows/.test(ua)) return "Windows 浏览器";
-  return "浏览器";
+  const browser = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : /Firefox\//.test(ua) ? "Firefox" : "浏览器";
+  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : "";
+  return os ? `${os} 上的 ${browser}` : browser;
 }
 
 /** Auris Cloud, before this browser has logged in. */
 export function Login() {
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [device, setDevice] = useState(deviceName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -24,7 +21,7 @@ export function Login() {
     setBusy(true);
     setError(null);
     try {
-      await api.login(password, device.trim());
+      await api.login(username.trim(), password, deviceName());
       window.location.reload();
     } catch (err) {
       setError((err as Error).message);
@@ -33,26 +30,27 @@ export function Login() {
   };
 
   return (
-    <div className="center-note">
-      <form className="login" onSubmit={(e) => void submit(e)}>
-        <div className="brand">
-          <img src="/favicon.svg" alt="" width={32} height={32} />
-          Auris
-        </div>
-        <p className="muted small">登录后，这个浏览器就能听云端书架上的书，进度和其他设备同步。</p>
-        <label className="field">
-          <span>密码</span>
-          <input type="password" autoComplete="current-password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
-        </label>
-        <label className="field">
-          <span>设备名称</span>
-          <input value={device} onChange={(e) => setDevice(e.target.value)} />
-        </label>
-        {error && <p className="err small">{error}</p>}
-        <button className="btn" type="submit" disabled={busy || password === ""}>
-          {busy ? "登录中…" : "登录"}
-        </button>
-      </form>
+    <div className="login-page">
+      <div className="login-card">
+        <img className="login-logo" src={asset("favicon.svg")} alt="" width={56} height={56} />
+        <h1>Auris</h1>
+        <p className="login-sub">登录后接着听你的书，进度和电脑、手机同步。</p>
+        <form onSubmit={(e) => void submit(e)}>
+          <label className="login-field">
+            <span>用户名</span>
+            <input autoComplete="username" autoCapitalize="none" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} />
+          </label>
+          <label className="login-field">
+            <span>密码</span>
+            <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </label>
+          {error && <p className="login-error">{error}</p>}
+          <button className="login-submit" type="submit" disabled={busy || !username.trim() || !password}>
+            {busy ? "登录中…" : "登录"}
+          </button>
+        </form>
+        <p className="login-foot">还没有账号？请管理员为你创建。</p>
+      </div>
     </div>
   );
 }

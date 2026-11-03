@@ -1,32 +1,29 @@
 # Auris 多端与同步设计
 
-> 状态（2026-11-03）：P0 和 P1 的代码已完成，并在本地对 oracle-test 上的 `auris_dev` 库测试通过；部署要等域名和 runner（见第 12 节）。P3 的 iOS 第一版（在线播放：书架、锁屏连续朗读、进度同步）已在模拟器上测通，见 `ios/`；离线下载和章节包还没做。
+> 状态（2026-11-03）：P0、P1 和 P3 第一版已完成。云端是多用户的（账号由管理员创建）；落地页和网页版已发布到 Cloudflare Pages，API 已部署在 oracle-test。对外可用还差两条 DNS 记录和 API 的证书，见第 12 节。iOS App 已在模拟器和 iPhone 16 上运行，离线下载和章节包还没做。
 
-现在的 Auris 是一个桌面应用：`auris-server` 在本机读 Calibre、清洗 EPUB、调用 Edge 或 Lark 合成语音，进度存在本机的 `auris.db` 里。这份文档讨论的是把它扩展成多端：桌面版（Windows）、网页版（部署在 oracle-test 上）、iOS 原生 App，以后还可能有别的端。这些端要共享同一个书架、同一份进度和笔记，并且都能听到电脑上生成的精品朗读。
+现在的 Auris 是一个桌面应用：`auris-server` 在本机读 Calibre、清洗 EPUB、调用 Edge 或 Lark 合成语音，进度存在本机的 `auris.db` 里。这份文档讨论的是把它扩展成多端：桌面版（Windows）、网页版（Cloudflare Pages）、iOS 原生 App，以后还可能有别的端。这些端要共享同一个书架、同一份进度和笔记，并且都能听到电脑上生成的精品朗读。
 
 ## 1. 各端的角色
 
 ```
-                ┌───────────────────────── oracle-test ─────────────────────────┐
-                │ nginx (auris.forgotway.com，只接受来自 Cloudflare 的请求)     │
-                │   ├─ /            网页版静态文件 (/opt/auris/web)             │
-                │   ├─ /api/        auris-cloud (127.0.0.1:18090)              │
-                │   └─ /media/      音频文件，由 nginx 直接发 (X-Accel-Redirect)│
-                │ auris-cloud ── PostgreSQL 14 (库 auris)                       │
-                │      └─ Edge TTS / 以后的云端 TTS API                         │
-                └───────▲──────────────────▲───────────────────▲───────────────┘
-                        │ 推送书和音频      │ 同步进度和笔记     │ 同步
-                        │ 双向同步进度笔记  │                    │ 离线下载
-                ┌───────┴────────┐  ┌──────┴──────┐   ┌─────────┴─────────┐
-                │ 桌面版 Windows  │  │ 网页版       │   │ iOS App (SwiftUI) │
-                │ Calibre + Lark  │  │ 只能在线使用 │   │ 离线优先          │
-                └────────────────┘  └─────────────┘   └───────────────────┘
+   auris.forgotway.com (Cloudflare Pages)        auris-api.forgotway.com (oracle-test)
+   ├─ /       落地页 (site/public)               nginx，只接受来自 Cloudflare 的请求
+   └─ /app/   网页版 (web, build:cloud)  ──────►  ├─ /api/    auris-cloud (127.0.0.1:18097)
+                                                   └─ /_media/ 封面和音频，由 nginx 直接发
+                                                  auris-cloud ── PostgreSQL 14 (库 auris)
+                                                       └─ Edge TTS / 以后的云端 TTS API
+                        ▲ 推送书和音频, 同步          ▲ 同步               ▲ 同步
+              ┌─────────┴──────┐             ┌────────┴────────┐  ┌─────────┴─────────┐
+              │ 桌面版 Windows  │             │ 网页版（浏览器）│  │ iOS App (SwiftUI) │
+              │ Calibre + Lark  │             │ 只能在线使用    │  │ 锁屏连续朗读      │
+              └────────────────┘             └─────────────────┘  └───────────────────┘
 ```
 
 | 端 | 负责什么 | 不负责什么 |
 |---|---|---|
 | **桌面版** | 唯一能读 Calibre 和解析 EPUB 的端，书的文本只能从这里来；唯一有 GPU、能跑 Lark 的端，精品朗读只在这里生成；把书和音频推到云端 | 不再是进度的唯一记录者 |
-| **云端 auris-cloud** | 保存所有端共享的状态（书架、文本、进度、笔记、设置）；存放音频；转发 Edge 和云端 TTS；托管网页版 | 不解析 EPUB、不跑 Lark、不碰 Calibre |
+| **云端 auris-cloud** | 账号；保存每个用户所有端共享的状态（书架、文本、进度、笔记、设置）；存放音频；转发 Edge 和云端 TTS | 不解析 EPUB、不跑 Lark、不碰 Calibre |
 | **网页版** | 在任何浏览器里在线听，复用现有的 React 前端 | 不能离线听；没有书库管理、论文、Lark 设置这些桌面功能 |
 | **iOS** | 离线优先：把书和音频下载到手机上，锁屏、后台连续播放，联网时同步 | 不做书库管理 |
 
@@ -164,14 +161,15 @@ oracle-test 还剩 34G。
 
 想在手机上让电脑预生成某本书的精品朗读：把现在本机的 `pregen` 队列表也同步到云端。桌面版在线时拉取队列，用 Lark 生成后上传，上传完后各端会看到这本书「精品朗读已就绪」。电脑不开机时，任务就一直排在队列里等。
 
-## 6. 鉴权
+## 6. 账号和鉴权
 
-只有你一个用户，但有多个设备。
+多个用户，每人多个设备。
 
-- 云端在 `/etc/auris.env` 里保存一个密码的 argon2 哈希。每个新设备第一次用密码登录，`POST /api/auth/login` 返回一个**设备 token**：随机 32 字节，库里只存它的哈希，带有设备名和最后使用时间。
-- 桌面版把 token 存在 `config.json` 的 `cloud` 一节（和 Gemini key 放在一起，都不进仓库），iOS 存在 Keychain 里，网页版用 `HttpOnly; Secure; SameSite=Lax` 的 cookie。
-- 设置页里能看到所有设备，可以注销任意一个。
-- nginx 和 retroword 一样，只接受来自 Cloudflare 的请求（`$from_cloudflare`），并设置 `client_max_body_size 100m`。这和 Cloudflare 免费版单次请求 100MB 的上限一致，所以音频要按句或按章上传，不能一次传整本书。
+- **账号**：用户名 + 密码（argon2 哈希），存在 `users` 表。没有公开注册：第一个账号在服务器上用 `echo 密码 | auris-cloud add-user 名字` 创建（第一个总是管理员），之后由管理员在网页版的「设置 → 用户管理」里新建、重置密码（同时让那人的其他设备退出）或删除（连同他的所有数据）。每人可以在「设置 → 账号」里改自己的密码。
+- **数据按用户隔离**：书、句子、进度、笔记、语速、设置和设备都带 `owner` 列，所有查询都按它过滤；同一本书（同一个 Calibre uuid）在不同用户那里是两份。音频按内容寻址，所有人共用，不含个人信息。
+- **设备 token**：每个设备第一次用用户名和密码登录，`POST /api/auth/login` 返回一个随机 32 字节的 token，库里只存它的哈希，带设备名和最后使用时间。桌面版把 token 存在 `config.json` 的 `cloud` 一节，iOS 存在 Keychain 里，网页版用 `HttpOnly; Secure; SameSite=Lax` 的 cookie。设置页里能看到自己的所有设备，可以退出任意一个。
+- **跨域**：网页版在 `auris.forgotway.com`，API 在 `auris-api.forgotway.com`。两者同属 forgotway.com，cookie 算同站，会随请求发送；API 只对 `AURIS_WEB_ORIGINS` 里的来源允许带凭据的跨域请求。
+- nginx 和 retroword 一样，只接受来自 Cloudflare 的请求（`$from_cloudflare`），并设置 `client_max_body_size 100m`，和 Cloudflare 免费版单次请求 100MB 的上限一致。
 
 ## 7. 部署（oracle-test）
 
@@ -180,13 +178,14 @@ oracle-test 还剩 34G。
 ```
 /opt/auris/server          当前版本的二进制文件（x86_64-unknown-linux-gnu）
 /opt/auris/server.prev     上一个版本，用于回滚
-/opt/auris/web             网页版的 dist
-/etc/auris.env             DATABASE_URL、密码哈希、TTS key 等
-/var/lib/auris/media/      音频和章节包
-/etc/nginx/sites-enabled/auris   auris.forgotway.com，Let's Encrypt
+/etc/auris.env             DATABASE_URL、AURIS_WEB_ORIGINS
+/var/lib/auris/media/      封面（按用户分目录）和音频
+/etc/nginx/sites-available/auris   auris-api.forgotway.com，Let's Encrypt（证书签好后再启用）
 ```
 
-systemd 单元 `auris.service`：`User=ubuntu`、`MemoryMax=200M`、`Requires=postgresql.service`、`Restart=on-failure`。
+systemd 单元 `auris.service`：`User=ubuntu`、`127.0.0.1:18097`（18090 已被 burrow 占用）、`MemoryMax=200M`、`Requires=postgresql.service`、`Restart=on-failure`。
+
+落地页和网页版在 Cloudflare Pages 的 `auris` 项目（`auris-d8k.pages.dev`）：`npm run build:cloud`（在 web/ 里）+ `node site/build.mjs` 生成 `site/dist`，再 `wrangler pages deploy site/dist --project-name auris`。
 
 ### 7.1 CI/CD
 
@@ -198,7 +197,7 @@ git.forgotway.com 上现有的 runner：
 需要做的：
 
 1. 在 Mac mini 上为 forgotway 再注册一个 runner（或者改成实例级别），复用 `specola/scripts/ci_forgejo_runner_macos.sh` 和 `ci_forgejo_runner_orbstack.sh`，换一个 runner 名字和 LaunchDaemon 的 label，标签不变。
-2. 新增 `.forgejo/workflows/cloud.yml`：master 上 `crates/cloud/` 或 `web/` 有改动时触发。在 `linux-x64` 上编译 `auris-cloud` 和网页版，然后用 secret 里的部署密钥 scp 到 oracle-test，依次执行 `server → server.prev`、换上新版本、`systemctl restart auris`、检查 `/health`，失败就自动回滚。
+2. `.forgejo/workflows/cloud.yml`（已写好）：master 上云端、网页或落地页有改动时触发。`api` 任务在 `linux-x64` 上编译 `auris-cloud`，通过只能运行 `auris-deploy` 的部署密钥装到 oracle-test，启动失败自动回滚；`pages` 任务构建网页版和落地页，发布到 Cloudflare Pages。
 3. 新增 `.forgejo/workflows/ios.yml`：在 `macos-arm64` 上运行。runner 是 LaunchDaemon，没有登录会话，所以每次任务都要用 `security create-keychain` 临时建一个钥匙串，导入 secret 里的证书和描述文件，签名后上传到 TestFlight（需要付费开发者账号，见第 10 节）。
 
 ## 8. 代码结构
@@ -253,24 +252,31 @@ P1 已知的不足：
 - 书里的插图还没有传到云端，网页版看到的是图片占位。
 - 「在别的设备上听到第 N 章，跳过去？」的提示还没做：各设备的位置已经存在 `progress_by_device` 里，但目前是直接用最新的位置。
 
-## 12. 上线步骤（oracle-test）
+## 12. 上线步骤
 
 已经做好的：
 
-- `auris` 库和角色（另有测试用的 `auris_dev`），连接串在 `/etc/auris.env`；
-- 每晚的备份脚本 `/usr/local/sbin/pg-backup` 和定时器 `pg-backup.timer`（UTC 19:30）；
-- `/etc/systemd/system/auris.service`、`/usr/local/sbin/auris-deploy`，以及 `/opt/auris`、`/var/lib/auris/media` 这两个目录。
+- **oracle-test**：
+  - `auris` 库和角色，另有测试用的 `auris_dev`；
+  - 每晚的备份（`pg-backup.timer`，UTC 19:30）；
+  - `auris.service` 已在 127.0.0.1:18097 运行；
+  - 第一个管理员账号 `stonejing`；
+  - nginx 配置放在 `sites-available/auris`，还没启用。
+- **Cloudflare Pages**：`auris` 项目已发布，自定义域名 `auris.forgotway.com` 已添加，等待 DNS。
 
 还要你手动做的：
 
-1. **允许备份写到 oracle-network**：在 oracle-network 的 `~/.ssh/authorized_keys` 里加一行，只允许往 `~/backups/oracle-test` 写：
-   `command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ` + oracle-test 上 `/root/.ssh/backup_ed25519.pub` 的内容。
-   然后在 oracle-test 上执行 `sudo systemctl start pg-backup` 检查一次。
-2. **密码**：在 Windows 上执行 `echo 你的密码 | target\debug\auris-cloud.exe hash-password`，把输出写进 oracle-test 的 `/etc/auris.env`：`AURIS_PASSWORD_HASH='…'`。哈希里有 `$`，要用单引号括起来。
-3. **域名**：在 Cloudflare 里加一条 `auris` 的 A 记录，指向 217.142.244.164，并开启代理（橙色云朵）。然后在 oracle-test 上执行
-   `sudo certbot certonly --webroot -w /var/www/acme -d auris.forgotway.com`，
-   再把 `deploy/nginx-auris.conf` 放到 `/etc/nginx/sites-enabled/auris`，执行 `sudo nginx -t && sudo systemctl reload nginx`。
-4. **CI**：
-   - 在 Mac mini 上为 forgotway 注册一个 `linux-x64` runner；
-   - 生成一对部署密钥：私钥放进仓库的 secret `ORACLE_TEST_DEPLOY_KEY`，公钥加到 oracle-test 的 `~/.ssh/authorized_keys`，前面写上 `command="/usr/local/sbin/auris-deploy",restrict `；
-   - 推送到 master，或者手动运行 Cloud workflow。
+1. **两条 DNS 记录**（Cloudflare → forgotway.com → DNS，都开启代理/橙色云朵）：
+   - `CNAME  auris      →  auris-d8k.pages.dev`
+   - `A      auris-api  →  217.142.244.164`
+2. **API 的证书**：DNS 生效后，在 oracle-test 上执行：
+   ```bash
+   sudo certbot certonly --webroot -w /var/www/acme -d auris-api.forgotway.com
+   sudo ln -s /etc/nginx/sites-available/auris /etc/nginx/sites-enabled/auris
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+3. **备份写到 oracle-network**：在 oracle-network 的 `~/.ssh/authorized_keys` 里加一行（只允许往 `~/backups/oracle-test` 写）：
+   `command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ` 加上 oracle-test 上 `/root/.ssh/backup_ed25519.pub` 的内容。然后在 oracle-test 上执行 `sudo systemctl start pg-backup` 检查一次。
+4. **CI**（可选，不做就手动部署）：
+   - 在 Mac mini 上为 forgotway 注册 `linux-x64` runner；
+   - 在仓库 secret 里放 `ORACLE_TEST_DEPLOY_KEY`（对应的公钥加到 oracle-test 的 `authorized_keys`，前面写 `command="/usr/local/sbin/auris-deploy",restrict `）和 `CLOUDFLARE_API_TOKEN`（Pages: Edit）。
