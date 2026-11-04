@@ -433,6 +433,31 @@ impl Lark {
     }
 }
 
+/// Edge turns connections away now and then (HTTP 503), even when asked once a
+/// minute; the next try often works. How long to wait before each new try.
+const EDGE_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(6)];
+
+/// Runs `op`, trying again after each of `waits` while it fails.
+async fn retrying<T, F, Fut>(waits: &[Duration], mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut waits = waits.iter();
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(e) => match waits.next() {
+                Some(wait) => {
+                    tracing::warn!("{e:#}; trying again in {wait:?}");
+                    tokio::time::sleep(*wait).await;
+                }
+                None => return Err(e),
+            },
+        }
+    }
+}
+
 /// An Edge voice, as MP3, and when each word is spoken. The player applies
 /// the speaking rate, so it is always 1.
 async fn edge_say(text: &str, voice: &str) -> Result<(Vec<u8>, Vec<WordTime>)> {
@@ -445,9 +470,15 @@ async fn edge_say(text: &str, voice: &str) -> Result<(Vec<u8>, Vec<WordTime>)> {
         volume: 0,
     };
     let ssml = escape_xml(text);
-    let spoken = tokio::task::spawn_blocking(move || connect().and_then(|mut c| c.synthesize(&ssml, &config)))
-        .await?
-        .map_err(|e| anyhow!("Edge 语音出错（需要联网）：{e}"))?;
+    let spoken = retrying(&EDGE_RETRY_WAITS, || {
+        let (ssml, config) = (ssml.clone(), config.clone());
+        async move {
+            tokio::task::spawn_blocking(move || connect().and_then(|mut c| c.synthesize(&ssml, &config)))
+                .await?
+                .map_err(|e| anyhow!("Edge 语音出错（需要联网）：{e}"))
+        }
+    })
+    .await?;
     if spoken.audio_bytes.is_empty() {
         bail!("Edge 语音没有返回音频（声音 {voice}）");
     }
@@ -491,6 +522,28 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retrying_stops_at_the_first_success_or_after_every_wait() {
+        let waits = [Duration::ZERO; 2];
+        let mut calls = 0;
+        let ok = retrying(&waits, || {
+            calls += 1;
+            let n = calls;
+            async move { if n < 3 { bail!("503") } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 3);
+
+        let mut calls = 0;
+        let failed: Result<()> = retrying(&waits, || {
+            calls += 1;
+            async { bail!("503") }
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(calls, 3, "the first try and one after each wait");
+    }
 
     /// Needs the network; run with `cargo test -- --ignored`.
     #[tokio::test]

@@ -3,7 +3,7 @@
 SwiftUI, iOS 17+. Listens to the books on the Auris Cloud shelf; reading position and speaking rate
 sync with the desktop app and the web page (docs/sync-design.md §9).
 
-- `Reader.swift`: keeps four sentences queued in an `AVQueuePlayer`, so reading carries on with the
+- `Reader.swift`: keeps eight sentences queued in an `AVQueuePlayer`, so reading carries on with the
   screen locked; each clip is downloaded once into Caches. Lock screen and headphone controls, the
   position saved at most every 10 s (and on pause, a jump or going to the background), and picked
   up from other devices on coming back to the foreground.

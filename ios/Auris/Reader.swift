@@ -41,8 +41,12 @@ final class Reader {
     private var savedAt = Date.distantPast
     private var observation: NSKeyValueObservation?
 
-    /// Sentences kept queued ahead of the one playing.
-    private static let lookahead = 4
+    /// Sentences kept queued ahead of the one playing: about a minute of reading,
+    /// to ride out the voice service failing for a while.
+    private static let lookahead = 8
+    /// Tries for one sentence before giving up: a few minutes, with the cloud's own retries.
+    private static let fillTries = 12
+    private static let fillRetryWait: Duration = .seconds(5)
     private static let saveEvery: TimeInterval = 10
 
     var chapter: ChapterInfo? { outline?.chapter(of: seq) }
@@ -287,6 +291,7 @@ final class Reader {
         let gen = generation
         Task {
             defer { filling = false }
+            var failures = 0
             while gen == generation, queued.count < Self.lookahead {
                 let next: Int?
                 if let last = queued.last { next = await speakable(after: last) } else { next = await speakable(from: seq) }
@@ -297,16 +302,26 @@ final class Reader {
                     player.insert(item, after: nil)
                     itemSeq[ObjectIdentifier(item)] = next
                     queued.append(next)
+                    if failures > 0 {
+                        failures = 0
+                        error = nil
+                    }
                     if playing, player.timeControlStatus != .playing { player.play() }
                 } catch CloudError.unauthorized {
                     error = CloudError.unauthorized.localizedDescription
                     pause()
                     return
                 } catch {
-                    // Offline or a voice that failed: stop at the last sentence that could be read.
-                    self.error = "无法朗读第 \(next + 1) 句：\(error.localizedDescription)"
-                    if queued.isEmpty { pause() }
-                    return
+                    // Offline, or the voice service turning requests away for a while: the
+                    // sentences already queued keep playing meanwhile, so keep trying.
+                    failures += 1
+                    guard failures < Self.fillTries else {
+                        self.error = "无法朗读第 \(next + 1) 句：\(error.localizedDescription)"
+                        if queued.count <= 1 { pause() }
+                        return
+                    }
+                    if queued.count <= 1 { self.error = "语音服务暂时不可用，正在重试…" }
+                    try? await Task.sleep(for: Self.fillRetryWait)
                 }
             }
         }
