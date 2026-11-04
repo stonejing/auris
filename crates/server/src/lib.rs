@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
 mod hp;
+mod narration;
 mod papers;
 mod pregen;
 mod settings;
@@ -57,6 +58,7 @@ pub struct AppState {
     /// Auris Cloud; replaced when logging in or out in settings.
     cloud: std::sync::RwLock<Option<auris_core::config::CloudConfig>>,
     sync_status: Mutex<sync::SyncStatus>,
+    clip_status: Mutex<narration::ClipStatus>,
     /// Nudges the sync loop after a change here.
     sync_wake: tokio::sync::Notify,
 }
@@ -76,6 +78,7 @@ impl AppState {
         Ok(Arc::new(Self {
             cloud,
             sync_status: Mutex::default(),
+            clip_status: Mutex::default(),
             sync_wake: tokio::sync::Notify::new(),
             cfg,
             libs,
@@ -247,6 +250,7 @@ pub async fn serve(state: Arc<AppState>, listener: tokio::net::TcpListener) -> a
     tokio::spawn(pregen::run(state.clone()));
     tokio::spawn(hp::resend_pending(state.clone()));
     tokio::spawn(sync::run(state.clone()));
+    tokio::spawn(narration::run(state.clone()));
     axum::serve(listener, router(state)).await.context("server stopped")
 }
 

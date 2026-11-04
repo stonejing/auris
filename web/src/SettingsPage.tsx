@@ -175,7 +175,7 @@ export function SettingsPage({
             <Section
               id="cloud"
               title="云同步"
-              desc="登录 Auris Cloud 后，听过的书、整本预生成的书和手动放上去的书会传到云端书架；进度、笔记、每本书的语速和声音设置在所有设备间同步。在后台进行，断网时攒着，联网后自动补上。"
+              desc="登录 Auris Cloud 后，听过的书、整本预生成的书和手动放上去的书会传到云端书架；进度、笔记、每本书的语速和声音设置在所有设备间同步，预生成好的精品朗读也会上传，网页版和手机上都能听。在后台进行，断网时攒着，联网后自动补上。"
             >
               <CloudSync onToast={setToast} />
             </Section>
@@ -310,6 +310,11 @@ function CloudSync({ onToast }: { onToast: (m: string) => void }) {
       <Row label="状态" hint={status.pending > 0 ? `${status.pending} 处改动等待上传` : undefined}>
         <span className={status.error ? "err small" : "small"}>{state}</span>
       </Row>
+      {(status.clips.error || status.clips.on_cloud + status.clips.waiting > 0) && (
+        <Row label="精品朗读" hint={status.clips.waiting > 0 ? `还有 ${status.clips.waiting} 句等待上传` : undefined}>
+          <span className={status.clips.error ? "err small" : "small"}>{status.clips.error ?? `云端已有 ${status.clips.on_cloud} 句`}</span>
+        </Row>
+      )}
       <div className="set-row">
         <button className="btn-text" onClick={() => void api.syncNow().then(() => onToast("马上同步"))}>
           立即同步

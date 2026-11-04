@@ -5,7 +5,7 @@
 ## 语音
 
 - 快速语音：边听边生成。默认是 Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），带逐词时间戳用来高亮；也可以选「Lark · 模型 · 声音」，由 Lark 在显卡上现场合成（只高亮整句，MOSS-Nano 最快，CosyVoice 一般跟不上实时）；
-- 精品朗读：克隆音色，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。模型可以在设置页选 Lark 里的任意一个（CosyVoice、Qwen3-TTS、MOSS-Nano，`GET /engines`），不选就跟随 Lark 的默认模型；换模型后会重新生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。
+- 精品朗读：克隆音色，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。模型可以在设置页选 Lark 里的任意一个（CosyVoice、Qwen3-TTS、MOSS-Nano，`GET /engines`），不选就跟随 Lark 的默认模型；换模型后会重新生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。登录 Auris Cloud 后，预生成队列里的书已经生成的句子会转成 MP3 在后台上传，网页版和 iOS 也能听到；其他 Lark 语音只留在本机。
 
 Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的模型、声音和语气，并测试连接。
 
@@ -58,7 +58,7 @@ Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows
 ## 结构
 
 - `crates/core`：Calibre 读取、EPUB 解析、文本清洗、Edge TTS 客户端、调用 Lark 的精品朗读客户端和音频缓存、SQLite 存储
-- `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面；`sync.rs` 和 Auris Cloud 同步
+- `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面；`sync.rs` 和 Auris Cloud 同步，`narration.rs` 把精品朗读传上去
 - `crates/cloud`：Auris Cloud，部署在 oracle-test 上的同步服务和网页版（PostgreSQL），设计和上线步骤见 [docs/sync-design.md](docs/sync-design.md)
 - `crates/proto`：桌面版、云端和其他客户端之间的同步协议类型
 - `ios`：iOS App（SwiftUI），听云端书架上的书，锁屏连续朗读，进度同步；构建见 [ios/README.md](ios/README.md)

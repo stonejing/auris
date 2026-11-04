@@ -410,6 +410,8 @@ export interface SyncStatus {
   error: string | null;
   books: number;
   pending: number;
+  /** The narrator's audio on its way to the cloud. */
+  clips: { on_cloud: number; waiting: number; error: string | null };
 }
 
 export interface CloudDevice {

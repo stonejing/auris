@@ -5,7 +5,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use auris_proto::{Change, Changes, PublishBook, Push, ShelfEntry};
+use auris_proto::{Change, Changes, ClipKeys, PublishBook, Push, ShelfEntry};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -17,10 +17,16 @@ use serde_json::Value;
 use tokio_stream::StreamExt as _;
 
 use crate::auth::Device;
-use crate::books::cover_path;
+use crate::books::{cover_path, narration_key, narration_path};
 use crate::{ApiError, ApiResult, Cloud, S, db};
 
 type Me = Extension<Device>;
+
+/// A long sentence at 48 kbps is well under 1 MB.
+const MAX_CLIP: usize = 16 << 20;
+const MAX_CLIP_KEYS: usize = 5000;
+/// Free space below which narrated clips are refused.
+const MIN_FREE: u64 = 5 << 30;
 
 pub async fn shelf(State(c): S, Extension(d): Me) -> ApiResult<Vec<ShelfEntry>> {
     let rows = c.client().await?.query("SELECT uid, rev, has_cover FROM books WHERE owner = $1 AND NOT removed", &[&d.owner]).await?;
@@ -130,6 +136,50 @@ pub async fn put_cover(State(c): S, Extension(d): Me, Path(uid): Path<String>, b
     tokio::fs::rename(&tmp, &path).await?;
     db.execute("UPDATE books SET has_cover = true WHERE owner = $1 AND uid = $2", &[&d.owner, &uid]).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Which of these narrated clips this user has not uploaded yet.
+pub async fn missing_clips(State(c): S, Extension(d): Me, Json(b): Json<ClipKeys>) -> ApiResult<ClipKeys> {
+    if b.keys.len() > MAX_CLIP_KEYS {
+        return Err(ApiError::unprocessable("too many keys"));
+    }
+    let mut keys = Vec::new();
+    for key in b.keys {
+        let file = format!("{key}.mp3");
+        if narration_key(&file).is_none() {
+            return Err(ApiError::unprocessable("not a clip key"));
+        }
+        if !c.media.join(narration_path(d.owner, &key)).is_file() {
+            keys.push(key);
+        }
+    }
+    Ok(Json(ClipKeys { keys }))
+}
+
+/// Keeps a narrated clip. Refuses once the disk is nearly full, so the audio
+/// cannot crowd out the database and the Edge clips.
+pub async fn put_clip(State(c): S, Extension(d): Me, Path(file): Path<String>, body: Bytes) -> Result<StatusCode, ApiError> {
+    let key = narration_key(&file).ok_or_else(|| ApiError::unprocessable("not a clip name"))?;
+    if body.len() > MAX_CLIP || !is_mp3(&body) {
+        return Err(ApiError::unprocessable("clip must be an MP3 under 16 MB"));
+    }
+    if fs2::available_space(&c.media)? < MIN_FREE {
+        tracing::error!("media disk nearly full: refusing narrated clips");
+        return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, "云端磁盘快满了，暂停接收精品朗读".into()));
+    }
+    let path = c.media.join(narration_path(d.owner, key));
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let tmp = path.with_extension("mp3.tmp");
+    tokio::fs::write(&tmp, &body).await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// An ID3 tag or an MPEG frame sync.
+fn is_mp3(b: &[u8]) -> bool {
+    b.starts_with(b"ID3") || (b.len() > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0)
 }
 
 pub async fn push(State(c): S, Extension(d): Me, Json(p): Json<Push>) -> Result<StatusCode, ApiError> {

@@ -59,20 +59,20 @@ pub async fn run(s: Arc<AppState>) {
     }
 }
 
-struct Round<'a> {
-    s: &'a Arc<AppState>,
-    http: &'a reqwest::Client,
-    cloud: &'a CloudConfig,
+pub(crate) struct Round<'a> {
+    pub(crate) s: &'a Arc<AppState>,
+    pub(crate) http: &'a reqwest::Client,
+    pub(crate) cloud: &'a CloudConfig,
 }
 
 /// The books on this device that the cloud knows about, by uid and by key.
-struct Books {
+pub(crate) struct Books {
     by_uid: HashMap<String, Book>,
-    uid_of: HashMap<BookKey, String>,
+    pub(crate) uid_of: HashMap<BookKey, String>,
 }
 
 impl Books {
-    fn new(books: &[Book]) -> Self {
+    pub(crate) fn new(books: &[Book]) -> Self {
         let mut by_uid = HashMap::new();
         let mut uid_of = HashMap::new();
         for b in books.iter().filter(|b| !b.uuid.is_empty()) {
@@ -84,11 +84,11 @@ impl Books {
 }
 
 impl Round<'_> {
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("{}/api{path}", self.cloud.url.trim_end_matches('/'))
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    pub(crate) async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let res = req.bearer_auth(&self.cloud.token).send().await.context("Auris Cloud 连不上")?;
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Auris Cloud 不认这台设备了（可能已被注销），请在设置里重新登录");
@@ -398,6 +398,8 @@ pub struct StatusView {
     status: SyncStatus,
     /// Changes here not yet pushed.
     pending: usize,
+    /// The narrator's audio on its way up.
+    clips: crate::narration::ClipStatus,
 }
 
 pub async fn status(State(s): S) -> ApiResult<StatusView> {
@@ -406,7 +408,8 @@ pub async fn status(State(s): S) -> ApiResult<StatusView> {
         None => (None, None),
     };
     let pending = s.store.lock().unwrap().dirty()?.len();
-    Ok(Json(StatusView { url, user, default_url: DEFAULT_URL, status: s.sync_status.lock().unwrap().clone(), pending }))
+    let clips = s.clip_status.lock().unwrap().clone();
+    Ok(Json(StatusView { url, user, default_url: DEFAULT_URL, status: s.sync_status.lock().unwrap().clone(), pending, clips }))
 }
 
 /// Where Auris Cloud's API is unless the settings say otherwise.

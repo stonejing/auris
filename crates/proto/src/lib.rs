@@ -77,6 +77,24 @@ pub struct ShelfEntry {
     pub has_cover: bool,
 }
 
+/// `POST /api/sync/clips/missing`, both ways: the narrated clips a device has,
+/// and the ones among them the cloud lacks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipKeys {
+    pub keys: Vec<String>,
+}
+
+/// Who narrates, as the `narrator` setting: with these the cloud works out the
+/// clip of any sentence by itself (`auris_core::tts::clip_key`), so narration
+/// keeps working when a new rev of a book moves its sentences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Narrator {
+    /// The voice id, e.g. `cosy:default`.
+    pub voice: String,
+    pub engine: String,
+    pub style: String,
+}
+
 /// A piece of shared state. Every kind but `Book` can be written by any
 /// device; the one with the latest `at` wins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

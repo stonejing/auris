@@ -130,6 +130,27 @@ const EDGE_VOICES: &[(&str, Lang, &str)] = &[
     ("ja-JP-KeitaNeural", Lang::Ja, "圭太（男）"),
 ];
 
+/// The cache key of a sentence in a voice. `engine` and `style` only count for
+/// the narrator: Auris Cloud calls this too, to find the clips the desktop app
+/// uploaded, so changing it orphans what is on the cloud as well as what is here.
+pub fn clip_key(text: &str, voice: &str, engine: &str, style: &str) -> String {
+    // The narrator's engine and delivery instruction change the audio as much as the voice does.
+    // Lark's default engine is left out, so audio made before engines could be chosen is still found.
+    let narrated;
+    let voice = if voice.starts_with("cosy:") && !engine.is_empty() {
+        narrated = format!("{voice}@{engine}");
+        &narrated
+    } else {
+        voice
+    };
+    let digest = if voice.starts_with("cosy:") && !style.is_empty() {
+        Sha256::digest(format!("{voice}|{style}|{text}"))
+    } else {
+        Sha256::digest(format!("{voice}|{text}"))
+    };
+    hex::encode(&digest[..16])
+}
+
 /// Synthesizes into a content-addressed cache; concurrent requests for the
 /// same clip are coalesced.
 pub struct Tts {
@@ -239,22 +260,12 @@ impl Tts {
     }
 
     pub fn key(&self, text: &str, voice: &str) -> String {
-        // The narrator's engine and delivery instruction change the audio as much as the voice does.
-        // Lark's default engine is left out, so audio made before engines could be chosen is still found.
-        let Lark { cfg: LarkConfig { engine, style, .. }, .. } = &self.lark;
-        let narrated;
-        let voice = if voice.starts_with("cosy:") && !engine.is_empty() {
-            narrated = format!("{voice}@{engine}");
-            &narrated
-        } else {
-            voice
-        };
-        let digest = if voice.starts_with("cosy:") && !style.is_empty() {
-            Sha256::digest(format!("{voice}|{style}|{text}"))
-        } else {
-            Sha256::digest(format!("{voice}|{text}"))
-        };
-        hex::encode(&digest[..16])
+        clip_key(text, voice, &self.lark.cfg.engine, &self.lark.cfg.style)
+    }
+
+    /// Where a clip of this cache is.
+    pub fn clip_path(&self, clip: &Clip) -> PathBuf {
+        self.dir.join(format!("{}.{}", clip.key, clip.ext))
     }
 
     /// Path of a cached clip, for serving. Rejects anything that is not a cache key.
@@ -622,6 +633,18 @@ mod tests {
         let b = Tts::new(dir, LarkConfig { style: String::new(), ..LarkConfig::default() }).unwrap();
         assert_ne!(a.key("你好", "cosy:default"), b.key("你好", "cosy:default"));
         assert_eq!(a.key("你好", "edge:x"), b.key("你好", "edge:x"));
+    }
+
+    /// The cloud finds uploaded clips with `clip_key`, so it must name them as this cache does.
+    #[test]
+    fn the_cloud_names_clips_as_the_cache_does() {
+        let cfg = LarkConfig { engine: "qwen-tts".into(), style: "慢一点".into(), ..LarkConfig::default() };
+        let tts = Tts::new(std::env::temp_dir(), cfg.clone()).unwrap();
+        let voice = tts.narrator();
+        assert_eq!(tts.key("你好", &voice), clip_key("你好", &voice, &cfg.engine, &cfg.style));
+        assert_ne!(clip_key("你好", &voice, "", &cfg.style), clip_key("你好", &voice, &cfg.engine, &cfg.style));
+        // A fast voice's clip depends on neither.
+        assert_eq!(clip_key("你好", "edge:x", "a", "b"), clip_key("你好", "edge:x", "", ""));
     }
 
     #[test]

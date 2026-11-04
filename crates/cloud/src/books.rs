@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use auris_core::clean::Lang;
 use auris_core::store::Settings;
 use auris_core::tts::{self, Voice};
-use auris_proto::Change;
+use auris_proto::{Change, Narrator};
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::{StatusCode, header};
@@ -192,6 +192,31 @@ fn voice_for(c: &Cloud, lang: Lang, s: &Settings) -> String {
     chosen.clone().filter(|v| v.starts_with("edge:")).unwrap_or_else(|| c.tts.default_voice(lang))
 }
 
+/// Who narrates this user's books, once their desktop app has said.
+async fn narrator(c: &Cloud, d: &Device) -> Result<Option<Narrator>, ApiError> {
+    let v: Option<Value> = c
+        .client()
+        .await?
+        .query_opt("SELECT value FROM settings WHERE owner = $1 AND key = 'narrator'", &[&d.owner])
+        .await?
+        .map(|r| r.get(0));
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Where a user's narrated clip is, under the media folder. Kept apart from the
+/// Edge clips and per user, because the cloud cannot check that an upload is
+/// what its name says: a wrong one is only ever heard by whoever sent it. Not
+/// a cache either: it took hours of GPU time and only the desktop can remake it.
+pub fn narration_path(owner: i64, key: &str) -> String {
+    format!("clips/premium/{owner}/{key}.mp3")
+}
+
+/// The key in the name of a narrated clip, `<key>.mp3`; anything else could name a path.
+pub fn narration_key(file: &str) -> Option<&str> {
+    let key = file.strip_suffix(".mp3")?;
+    (key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(key)
+}
+
 #[derive(Serialize)]
 struct ClipView {
     seq: i64,
@@ -214,7 +239,17 @@ pub async fn tts_clip(State(c): S, Extension(d): Me, Path((lib, id, seq)): Path<
         return Err(ApiError::unprocessable("nothing to speak"));
     }
     let lang = Lang::from_code(&lang).unwrap_or(Lang::Zh);
-    let voice = voice_for(&c, lang, &settings(&c, &d).await?);
+    let settings = settings(&c, &d).await?;
+    if settings.narrated
+        && let Some(n) = narrator(&c, &d).await?
+    {
+        let key = tts::clip_key(&text, &n.voice, &n.engine, &n.style);
+        if c.media.join(narration_path(d.owner, &key)).is_file() {
+            let url = format!("/api/narration/{key}.mp3");
+            return Ok(Json(ClipView { seq, url, voice: n.voice, narrated: true, words: Vec::new() }).into_response());
+        }
+    }
+    let voice = voice_for(&c, lang, &settings);
     let clip = c.tts.clip(&text, &voice).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("合成失败：{e:#}")))?;
     let words = c.tts.words(&clip).map(|w| tts::align_words(&raw, &w)).unwrap_or_default();
     let url = format!("/api/audio/{}.{}", clip.key, clip.ext);
@@ -227,6 +262,12 @@ pub async fn audio(State(c): S, Path(file): Path<String>) -> Result<Response, Ap
     c.tts.audio_path(&file).ok_or_else(|| ApiError::not_found("no such clip"))?;
     let mime = if file.ends_with(".mp3") { "audio/mpeg" } else { "audio/wav" };
     media_file(&c, &format!("clips/{file}"), mime, "private, max-age=31536000, immutable").await
+}
+
+/// A narrated clip of this user's.
+pub async fn narration(State(c): S, Extension(d): Me, Path(file): Path<String>) -> Result<Response, ApiError> {
+    let key = narration_key(&file).ok_or_else(|| ApiError::not_found("no such clip"))?;
+    media_file(&c, &narration_path(d.owner, key), "audio/mpeg", "private, max-age=31536000, immutable").await
 }
 
 pub async fn get_progress(State(c): S, Extension(d): Me, Path(p): KeyPath) -> ApiResult<Value> {
@@ -428,4 +469,27 @@ pub async fn preview_voice(State(c): S, Json(b): Json<PreviewBody>) -> ApiResult
 /// Happy Path is reached from the desktop app only, for now.
 pub async fn hp_status() -> Json<Value> {
     Json(json!({ "configured": false, "pending": 0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_clip_names_reach_the_disk() {
+        let key = "0123456789abcdef0123456789abcdef";
+        assert_eq!(narration_key(&format!("{key}.mp3")), Some(key));
+        assert_eq!(narration_path(7, key), format!("clips/premium/7/{key}.mp3"));
+        for bad in [
+            key.to_string(),
+            format!("{key}.wav"),
+            format!("{}.mp3", key.to_uppercase()),
+            format!("{}.mp3", &key[1..]),
+            format!("../{}.mp3", &key[3..]),
+            format!("..\\{}.mp3", &key[3..]),
+            ".mp3".to_string(),
+        ] {
+            assert_eq!(narration_key(&bad), None, "{bad}");
+        }
+    }
 }
