@@ -118,6 +118,28 @@ export interface Pregen {
   style: string;
 }
 
+/** A book in the narrator's queue. */
+export interface QueuedBook {
+  key: string;
+  title: string;
+  authors: string[];
+  has_cover: boolean;
+  done: number;
+  total: number;
+  done_at: string | null;
+  active: boolean;
+}
+
+/** The narrator's whole queue, in the order it takes the books, finished ones last. */
+export interface PregenQueue {
+  books: QueuedBook[];
+  online: boolean | null;
+  error: string | null;
+  eta_secs: number | null;
+  voice: string;
+  engine: string;
+}
+
 /** One of the engines Lark can narrate with. */
 export interface LarkEngine {
   id: string;
@@ -495,6 +517,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   pregen: (key: string) => request<Pregen>(`/books/${key}/pregen`),
+  pregenQueue: () => request<PregenQueue>("/pregen"),
   startPregen: (key: string) => request<Pregen>(`/books/${key}/pregen`, { method: "PUT" }),
   stopPregen: (key: string) => request<Pregen>(`/books/${key}/pregen`, { method: "DELETE" }),
   deleteNote: (noteId: number) => request<void>(`/notes/${noteId}`, { method: "DELETE" }),

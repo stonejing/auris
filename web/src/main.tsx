@@ -7,6 +7,7 @@ import { Login } from "./Login";
 import { MiniPlayer } from "./MiniPlayer";
 import { Papers } from "./Papers";
 import { Player } from "./Player";
+import { Queue } from "./Queue";
 import { SettingsPage } from "./SettingsPage";
 import "./styles.css";
 
@@ -27,6 +28,10 @@ function isSettingsRoute(): boolean {
   return window.location.hash.startsWith("#/settings");
 }
 
+function isQueueRoute(): boolean {
+  return window.location.hash.startsWith("#/queue");
+}
+
 /** `#/papers` is the list of papers (`""`), `#/paper/<key>` one paper; null elsewhere. */
 function parsePaperRoute(): string | null {
   if (window.location.hash.startsWith("#/papers")) return "";
@@ -45,17 +50,37 @@ const OPEN_RETRY_MS = 2000;
 function App() {
   const [bookKey, setBookKey] = useState(parseRoute);
   const [onSettings, setOnSettings] = useState(isSettingsRoute);
+  const [onQueue, setOnQueue] = useState(isQueueRoute);
   const [paperRoute, setPaperRoute] = useState(parsePaperRoute);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const sessionRef = useRef<Session | null>(null);
+  /** A book opened while another plays: on the page, silent until it is played. */
+  const [browsing, setBrowsing] = useState<Session | null>(null);
+  const browsingRef = useRef<Session | null>(null);
   const loading = useRef<string | null>(null);
+
+  const browse = useCallback((next: Session | null) => {
+    browsingRef.current = next;
+    setBrowsing(next);
+  }, []);
+
+  /** The browsed book becomes the one being listened to, in place of the last one. */
+  const listenToBrowsed = useCallback(() => {
+    const next = browsingRef.current;
+    if (!next) return;
+    sessionRef.current?.engine.destroy();
+    sessionRef.current = next;
+    setSession(next);
+    browse(null);
+  }, [browse]);
 
   useEffect(() => {
     const onHash = () => {
       setBookKey(parseRoute());
       setOnSettings(isSettingsRoute());
+      setOnQueue(isQueueRoute());
       setPaperRoute(parsePaperRoute());
     };
     window.addEventListener("hashchange", onHash);
@@ -69,9 +94,25 @@ function App() {
   }, []);
   useEffect(refreshSettings, [refreshSettings, onSettings]);
 
-  // Opening a different book replaces the session (and stops the old book).
+  // Playing the browsed book is what stops the other one.
   useEffect(() => {
-    if (bookKey === null || sessionRef.current?.book.key === bookKey || loading.current === bookKey) return;
+    if (!browsing) return;
+    const { engine } = browsing;
+    const off = engine.subscribe(() => {
+      if (engine.getState().playing) listenToBrowsed();
+    });
+    return () => void off();
+  }, [browsing, listenToBrowsed]);
+
+  // Opening a different book replaces the session (and stops the old book),
+  // unless the old book is playing: then the new one is only being browsed.
+  useEffect(() => {
+    const left = browsingRef.current;
+    if (left && left.book.key !== bookKey) {
+      left.engine.destroy();
+      browse(null);
+    }
+    if (bookKey === null || sessionRef.current?.book.key === bookKey || browsingRef.current || loading.current === bookKey) return;
     loading.current = bookKey;
     setOpenError(null);
     let timer = 0;
@@ -80,10 +121,16 @@ function App() {
         ([book, outline, s]) => {
           if (loading.current !== bookKey) return;
           loading.current = null;
-          sessionRef.current?.engine.destroy();
+          // Left again before it loaded.
+          if (parseRoute() !== bookKey) return;
           const next = { book, engine: new Engine(bookKey, outline, book.progress?.seq ?? 0, book.rate ?? s.settings.rate) };
-          sessionRef.current = next;
-          setSession(next);
+          if (sessionRef.current?.engine.getState().playing) {
+            browse(next);
+          } else {
+            sessionRef.current?.engine.destroy();
+            sessionRef.current = next;
+            setSession(next);
+          }
           setSettings(s);
         },
         (e: Error) => {
@@ -105,7 +152,7 @@ function App() {
       window.clearTimeout(timer);
       if (loading.current === bookKey) loading.current = null;
     };
-  }, [bookKey]);
+  }, [bookKey, browse]);
 
   const goLibrary = useCallback(() => {
     window.location.hash = "#/";
@@ -121,33 +168,42 @@ function App() {
       api.saveSettings(next.settings).catch(() => undefined);
       return next;
     });
-    const cur = sessionRef.current;
-    if (!cur) return;
-    // A book with its own rate keeps it when the default changes.
-    if (patch.rate !== undefined) {
-      if (cur.book.rate === null) cur.engine.setRate(patch.rate);
-    } else cur.engine.resetVoices();
+    for (const cur of [sessionRef.current, browsingRef.current]) {
+      if (!cur) continue;
+      // A book with its own rate keeps it when the default changes.
+      if (patch.rate !== undefined) {
+        if (cur.book.rate === null) cur.engine.setRate(patch.rate);
+      } else cur.engine.resetVoices();
+    }
   }, []);
 
   /** The open book's own rate; null goes back to the default in the settings. */
   const changeBookRate = useCallback(
     (rate: number | null) => {
-      const cur = sessionRef.current;
+      const cur = browsingRef.current ?? sessionRef.current;
       if (!cur) return;
       const next = { ...cur, book: { ...cur.book, rate } };
-      sessionRef.current = next;
-      setSession(next);
+      if (browsingRef.current) browse(next);
+      else {
+        sessionRef.current = next;
+        setSession(next);
+      }
       cur.engine.setRate(rate ?? settings?.settings.rate ?? 1);
       api.saveBookRate(cur.book.key, rate).catch(() => undefined);
     },
-    [settings],
+    [settings, browse],
   );
 
   const closeSession = useCallback(() => {
     sessionRef.current?.engine.destroy();
     sessionRef.current = null;
     setSession(null);
-  }, []);
+    // The book on the page takes over, so the keyboard and media keys reach it.
+    listenToBrowsed();
+  }, [listenToBrowsed]);
+
+  /** The book on the page, whichever of the two it is. */
+  const onPage = session?.book.key === bookKey ? session : browsing?.book.key === bookKey ? browsing : null;
 
   let view;
   if (onSettings) {
@@ -159,9 +215,11 @@ function App() {
         onBeforePreview={() => sessionRef.current?.engine.pause()}
       />
     );
+  } else if (onQueue && caps.desktop) {
+    view = <Queue onOpen={goBook} onBack={goLibrary} />;
   } else if (paperRoute !== null && !caps.desktop) {
     // Papers live in Zotero on the desktop.
-    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} onOpenPapers={goLibrary} />;
+    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} onOpenPapers={goLibrary} onOpenQueue={goLibrary} />;
   } else if (paperRoute === "") {
     view = <Papers onOpen={(key) => (window.location.hash = `#/paper/${key}`)} onBack={goLibrary} />;
   } else if (paperRoute !== null) {
@@ -176,13 +234,15 @@ function App() {
         onOpen={goBook}
         onOpenSettings={() => (window.location.hash = "#/settings")}
         onOpenPapers={() => (window.location.hash = "#/papers")}
+        onOpenQueue={() => (window.location.hash = "#/queue")}
       />
     );
-  } else if (session?.book.key === bookKey && settings) {
+  } else if (onPage && settings) {
     view = (
       <Player
-        engine={session.engine}
-        book={session.book}
+        key={onPage.book.key}
+        engine={onPage.engine}
+        book={onPage.book}
         settings={settings}
         onSettingsChange={changeSettings}
         onSettingsOpen={refreshSettings}
@@ -208,13 +268,17 @@ function App() {
     <div className="app">
       <div className="view">{view}</div>
       {showMini && <MiniPlayer session={session} onOpen={() => goBook(session.book.key)} onClose={closeSession} />}
-      {session && <MediaControls session={session} />}
+      {session && <MediaControls session={session} keysEngine={onPage?.engine ?? session.engine} />}
     </div>
   );
 }
 
-/** Media keys, the OS "now playing" card and keyboard shortcuts, wherever you are in the app. */
-function MediaControls({ session }: { session: Session }) {
+/**
+ * Media keys and the OS "now playing" card follow the book being listened to,
+ * wherever you are in the app; keyboard shortcuts follow `keysEngine`, the book
+ * on the page, like the buttons they stand for.
+ */
+function MediaControls({ session, keysEngine }: { session: Session; keysEngine: Engine }) {
   const { engine, book } = session;
   const state = useSyncExternalStore(engine.subscribe, engine.getState);
   const chapterTitle = engine.chapterInfo(engine.chapterIndexOf(state.seq))?.title;
@@ -253,15 +317,15 @@ function MediaControls({ session }: { session: Session }) {
       if (e.code === "Space") {
         e.preventDefault();
         // Held down, the key repeats: one press is one toggle.
-        if (!e.repeat) engine.toggle();
-      } else if (e.key === "ArrowRight") void engine.advance(1);
-      else if (e.key === "ArrowLeft") void engine.advance(-1);
-      else if (e.key === "PageDown") engine.jumpChapter(1);
-      else if (e.key === "PageUp") engine.jumpChapter(-1);
+        if (!e.repeat) keysEngine.toggle();
+      } else if (e.key === "ArrowRight") void keysEngine.advance(1);
+      else if (e.key === "ArrowLeft") void keysEngine.advance(-1);
+      else if (e.key === "PageDown") keysEngine.jumpChapter(1);
+      else if (e.key === "PageUp") keysEngine.jumpChapter(-1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [engine]);
+  }, [keysEngine]);
 
   return null;
 }

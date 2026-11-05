@@ -97,7 +97,7 @@ function CloudShelf({ bookKey, wanted }: { bookKey: string; wanted: boolean }) {
   );
 }
 
-function duration(secs: number): string {
+export function duration(secs: number): string {
   const h = Math.floor(secs / 3600);
   const m = Math.round((secs % 3600) / 60);
   return h > 0 ? `约 ${h} 小时 ${m} 分` : `约 ${Math.max(m, 1)} 分钟`;

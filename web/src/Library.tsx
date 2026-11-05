@@ -122,10 +122,12 @@ export function Library({
   onOpen,
   onOpenSettings,
   onOpenPapers,
+  onOpenQueue,
 }: {
   onOpen: (key: string) => void;
   onOpenSettings: () => void;
   onOpenPapers: () => void;
+  onOpenQueue: () => void;
 }) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const [libs, setLibs] = useState<LibraryInfo[]>([]);
@@ -239,6 +241,7 @@ export function Library({
         }}
         onSettings={onOpenSettings}
         onPapers={onOpenPapers}
+        onQueue={onOpenQueue}
       />
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
@@ -362,6 +365,7 @@ function Sidebar({
   onSelect,
   onSettings,
   onPapers,
+  onQueue,
 }: {
   books: Book[];
   libs: LibraryInfo[];
@@ -369,6 +373,7 @@ function Sidebar({
   onSelect: (s: Shelf) => void;
   onSettings: () => void;
   onPapers: () => void;
+  onQueue: () => void;
 }) {
   const counts = useMemo(() => {
     const c = (pred: (b: Book) => boolean) => books.filter(pred).length;
@@ -405,6 +410,10 @@ function Sidebar({
             <div className="side-head">阅读</div>
             <button className="side-item" onClick={onPapers}>
               <span className="side-label">论文（Zotero）</span>
+              <Icon name="chevron" />
+            </button>
+            <button className="side-item" onClick={onQueue}>
+              <span className="side-label">语音生成队列</span>
               <Icon name="chevron" />
             </button>
           </div>

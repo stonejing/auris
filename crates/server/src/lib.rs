@@ -204,6 +204,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/books/{lib}/{id}/rate", put(put_book_rate))
         .route("/books/{lib}/{id}/notes", get(list_notes).post(add_note))
         .route("/books/{lib}/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
+        .route("/pregen", get(pregen_queue))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
         .route("/audio/{file}", get(audio))
         .route("/settings", get(get_settings).put(put_settings))
@@ -582,6 +583,72 @@ async fn pregen_view(s: &Arc<AppState>, key: &BookKey) -> Result<PregenView, Api
         engine: s.tts.narrator_engine().to_string(),
         style: s.tts.narrator_style().to_string(),
     })
+}
+
+/// A book in the narrator's queue.
+#[derive(Serialize)]
+struct QueuedBook {
+    key: BookKey,
+    title: String,
+    authors: Vec<String>,
+    has_cover: bool,
+    /// Sentences narrated so far, of `total`.
+    done: usize,
+    total: usize,
+    done_at: Option<String>,
+    active: bool,
+}
+
+#[derive(Serialize)]
+struct PregenQueue {
+    /// In the order the narrator takes them, finished books last.
+    books: Vec<QueuedBook>,
+    online: Option<bool>,
+    error: Option<String>,
+    /// Rough time left for the whole queue at the current pace.
+    eta_secs: Option<f64>,
+    voice: String,
+    engine: String,
+}
+
+/// The whole queue, for its page.
+async fn pregen_queue(State(s): S) -> ApiResult<PregenQueue> {
+    let status = s.narrator.lock().unwrap().clone();
+    let st = s.clone();
+    let active = status.book.clone();
+    let mut books = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<QueuedBook>> {
+        let voice = st.tts.narrator();
+        let library = st.books()?;
+        let queue = st.store.lock().unwrap().pregen_queue()?;
+        let mut out = Vec::with_capacity(queue.len());
+        for p in queue {
+            let sentences = st.store.lock().unwrap().speakable(&p.book)?;
+            let done = sentences.iter().filter(|(_, t)| st.tts.cached(t, &voice).is_some()).count();
+            let book = library.iter().find(|b| b.key() == p.book);
+            out.push(QueuedBook {
+                title: book.map_or_else(|| p.book.to_string(), |b| b.title.clone()),
+                authors: book.map(|b| b.authors.clone()).unwrap_or_default(),
+                has_cover: book.is_some_and(|b| b.has_cover),
+                done,
+                total: sentences.len(),
+                done_at: p.done_at,
+                active: active.as_ref() == Some(&p.book),
+                key: p.book,
+            });
+        }
+        Ok(out)
+    })
+    .await??;
+    books.sort_by_key(|b| b.done_at.is_some());
+    let left: usize = books.iter().filter(|b| b.done_at.is_none()).map(|b| b.total - b.done).sum();
+    Ok(Json(PregenQueue {
+        books,
+        online: status.online,
+        error: status.error,
+        eta_secs: status.secs_per_sentence.map(|per| per * left as f64),
+        voice: s.tts.narrator(),
+        engine: s.tts.narrator_engine().to_string(),
+    }))
 }
 
 async fn get_pregen(State(s): S, Path(p): KeyPath) -> ApiResult<PregenView> {
