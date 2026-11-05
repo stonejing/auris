@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://auris.forgotway.com/sitemap.xml
