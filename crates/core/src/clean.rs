@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::epub::{BlockKind, Document, RawBlock, RawChapter};
 
 /// Bump when the output of this module changes, so imported books get re-processed.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

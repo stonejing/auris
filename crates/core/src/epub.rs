@@ -116,9 +116,20 @@ pub fn read(path: &Path) -> Result<Document> {
             }
         }
     }
-    let mut toc_map: HashMap<String, (String, i64)> = HashMap::new();
+    // Several entries may share a target ("第二部分" and its first chapter
+    // both pointing at one file): all are kept, in TOC order.
+    let mut toc_map: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    let mut toc_order: Vec<String> = Vec::new();
+    let mut toc_labels: HashSet<String> = HashSet::new();
     for e in toc {
-        toc_map.entry(e.target).or_insert((e.label, e.depth));
+        toc_labels.insert(squash(&e.label));
+        let entries = toc_map.entry(e.target.clone()).or_insert_with(|| {
+            toc_order.push(e.target);
+            Vec::new()
+        });
+        if !entries.iter().any(|(l, _)| *l == e.label) {
+            entries.push((e.label, e.depth));
+        }
     }
 
     let trust_toc = toc_map.len() >= 3;
@@ -132,8 +143,21 @@ pub fn read(path: &Path) -> Result<Document> {
             continue;
         }
         let Ok(html) = zip.text(&item.href) else { continue };
-        let mut walker = Walker::new(&item.href, &toc_map);
         let doc = Html::parse_document(&html);
+        // Entries that start at the top of this file: those naming the file,
+        // and those whose anchor is missing or is a footnote marker mid-text
+        // (some converters point chapters at `#ch1-back`).
+        let prefix = format!("{}#", item.href);
+        let mut starts: Vec<(String, i64)> = toc_map.get(&item.href).cloned().unwrap_or_default();
+        for key in toc_order.iter().filter(|k| k.starts_with(&prefix)) {
+            if !is_body_anchor(&doc, &key[prefix.len()..]) {
+                starts.extend(toc_map[key].iter().cloned());
+            }
+        }
+        let mut walker = Walker::new(&item.href, &toc_map);
+        for (title, _) in &starts {
+            walker.seen_titles.insert(title.clone());
+        }
         if let Some(body) = doc.root_element().children().filter_map(ElementRef::wrap).find(|e| e.value().name() == "body") {
             walker.walk(*body);
         }
@@ -143,11 +167,16 @@ pub fn read(path: &Path) -> Result<Document> {
         }
 
         let mut events = walker.events;
-        if !matches!(events.first(), Some(Event::Chapter(..))) {
-            if let Some((title, depth)) = toc_map.get(&item.href) {
-                events.insert(0, Event::Chapter(title.clone(), *depth));
-            }
+        // A part's title page left out of the TOC, when the TOC names that
+        // part elsewhere: its title is read there.
+        if trust_toc
+            && starts.is_empty()
+            && !events.is_empty()
+            && events.iter().all(|e| matches!(e, Event::Block(b) if b.kind == BlockKind::Heading && toc_labels.contains(&squash(&b.text))))
+        {
+            continue;
         }
+        events.splice(0..0, starts.into_iter().map(|(title, depth)| Event::Chapter(title, depth)));
         if !trust_toc {
             // No usable TOC: headings and "第三章" / "Chapter 3" lines start chapters.
             let mut with_heads = Vec::with_capacity(events.len());
@@ -386,6 +415,27 @@ fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Text without any whitespace, for comparing titles set on one or two lines.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether `#id` in this page marks a place in the reading text: the element
+/// exists and is not a footnote marker or a note (both skipped when read).
+fn is_body_anchor(doc: &Html, id: &str) -> bool {
+    let Some(el) = doc.root_element().descendants().filter_map(ElementRef::wrap).find(|e| e.value().id() == Some(id)) else {
+        return false;
+    };
+    !std::iter::once(*el).chain(el.ancestors()).any(|n| match n.value() {
+        Node::Element(e) => {
+            is_note(e)
+                || ((e.name() == "sup" || e.name() == "sub") && is_note_ref(n))
+                || (e.name() == "a" && e.attr("href").is_some_and(|h| h.contains('#')) && is_note_ref_text(n))
+        }
+        _ => false,
+    })
+}
+
 enum Event {
     /// A chapter starts: its title and depth in the table of contents.
     Chapter(String, i64),
@@ -406,7 +456,7 @@ const BLOCKS: &[&str] = &[
 
 struct Walker<'a> {
     path: &'a str,
-    toc: &'a HashMap<String, (String, i64)>,
+    toc: &'a HashMap<String, Vec<(String, i64)>>,
     events: Vec<Event>,
     buf: String,
     heading: bool,
@@ -422,7 +472,7 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(path: &'a str, toc: &'a HashMap<String, (String, i64)>) -> Self {
+    fn new(path: &'a str, toc: &'a HashMap<String, Vec<(String, i64)>>) -> Self {
         Self {
             path,
             toc,
@@ -466,7 +516,7 @@ impl<'a> Walker<'a> {
                     return;
                 }
                 if let Some(id) = e.id() {
-                    if let Some((title, depth)) = self.toc.get(&format!("{}#{}", self.path, id)) {
+                    for (title, depth) in self.toc.get(&format!("{}#{}", self.path, id)).into_iter().flatten() {
                         if self.seen_titles.insert(title.clone()) {
                             self.flush();
                             self.events.push(Event::Chapter(title.clone(), *depth));
@@ -718,6 +768,19 @@ mod tests {
             </ol></nav></body></html>"#;
         let d: Vec<_> = parse_nav(nav, "").into_iter().map(|e| (e.label, e.depth)).collect();
         assert_eq!(d, [("Part One".to_string(), 0), ("Chapter 1".to_string(), 1)]);
+    }
+
+    #[test]
+    fn footnote_markers_are_not_chapter_anchors() {
+        let doc = Html::parse_document(
+            r##"<html><body><h1 id="top">第1章</h1><p>八年级<a id="ch1-back" href="a.html#ch1"><sup>(1)</sup></a>都没能念完。</p>
+            <p>正文<sup id="r2"><a href="#n2">2</a></sup></p><aside epub:type="footnote" id="n2">注</aside></body></html>"##,
+        );
+        assert!(is_body_anchor(&doc, "top"));
+        assert!(!is_body_anchor(&doc, "ch1-back"));
+        assert!(!is_body_anchor(&doc, "r2"));
+        assert!(!is_body_anchor(&doc, "n2"));
+        assert!(!is_body_anchor(&doc, "missing"));
     }
 
     #[test]

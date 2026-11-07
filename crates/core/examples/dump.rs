@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
                 let silent: usize = chs.iter().flat_map(|c| &c.paras).flat_map(|p| &p.sentences).filter(|s| s.tts.is_empty()).count();
                 println!("{:>4} {:>3}ch {:>6}s {:>4}silent {:>5}ms  {}", book.id, chs.len(), sents, silent, t.elapsed().as_millis(), book.title);
                 if only.is_some() {
-                    for c in &chs { println!("  ## {} ({} paras)", c.title, c.paras.len()); }
+                    for c in &chs { println!("  {}## {} ({} paras)", "  ".repeat(c.level as usize), c.title, c.paras.len()); }
                     for c in chs.iter().take(4) { for p in c.paras.iter().take(6) { for s in &p.sentences {
                         println!("    [{:?}] {}\n         -> {}", s.lang, s.raw, s.tts);
                     }}}
