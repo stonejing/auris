@@ -113,7 +113,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auris-cloud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "auris-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "auris-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "auris-core",
  "auris-server",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "auris-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "auris-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "auris-core",
