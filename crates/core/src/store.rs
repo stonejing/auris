@@ -23,6 +23,15 @@ pub struct ChapterInfo {
     /// Depth in the table of contents: 0 for a top-level entry, 1 for a
     /// chapter inside a part, and so on.
     pub level: i64,
+    /// Characters the narrator speaks in it, for an estimate of its length.
+    pub chars: i64,
+}
+
+/// Seconds listened on one day (the listener's own calendar day, `YYYY-MM-DD`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ListenDay {
+    pub day: String,
+    pub seconds: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +164,9 @@ CREATE TABLE IF NOT EXISTS sync_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_books(
   lib TEXT NOT NULL, book INTEGER NOT NULL, rev TEXT NOT NULL DEFAULT '', wanted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(lib, book));
+CREATE TABLE IF NOT EXISTS listening(
+  day TEXT NOT NULL, lib TEXT NOT NULL, book INTEGER NOT NULL, seconds INTEGER NOT NULL,
+  PRIMARY KEY(day, lib, book)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS paper_words(
   paper TEXT NOT NULL, term TEXT NOT NULL, page INTEGER NOT NULL, sentence TEXT NOT NULL,
   meaning TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(paper, term)) WITHOUT ROWID;
@@ -362,9 +374,50 @@ impl Store {
             .conn
             .prepare_cached("SELECT idx, title, first_seq, count, level FROM chapters WHERE lib = ?1 AND book = ?2 ORDER BY idx")?;
         let rows = stmt.query_map(params![book.lib, book.id], |r| {
-            Ok(ChapterInfo { idx: r.get(0)?, title: r.get(1)?, first_seq: r.get(2)?, count: r.get(3)?, level: r.get(4)? })
+            Ok(ChapterInfo { idx: r.get(0)?, title: r.get(1)?, first_seq: r.get(2)?, count: r.get(3)?, level: r.get(4)?, chars: 0 })
         })?;
+        let mut chapters: Vec<ChapterInfo> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT chapter, SUM(length(tts)) FROM segments WHERE lib = ?1 AND book = ?2 GROUP BY chapter",
+        )?;
+        let lengths: std::collections::HashMap<i64, i64> = stmt
+            .query_map(params![book.lib, book.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))?
+            .collect::<rusqlite::Result<_>>()?;
+        for c in &mut chapters {
+            c.chars = lengths.get(&c.idx).copied().unwrap_or(0);
+        }
+        Ok(chapters)
+    }
+
+    // --- Listening record ---
+
+    /// Adds listening time to a book's total for a day.
+    pub fn add_listening(&self, day: &str, book: &BookKey, seconds: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO listening VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(day, lib, book) DO UPDATE SET seconds = seconds + excluded.seconds",
+            params![day, book.lib, book.id, seconds],
+        )?;
+        Ok(())
+    }
+
+    /// Seconds listened on each day that has any, oldest first.
+    pub fn listening_days(&self) -> Result<Vec<ListenDay>> {
+        let mut stmt = self.conn.prepare_cached("SELECT day, SUM(seconds) FROM listening GROUP BY day ORDER BY day")?;
+        let rows = stmt.query_map([], |r| Ok(ListenDay { day: r.get(0)?, seconds: r.get(1)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Minutes a day the listener means to listen.
+    pub fn listening_goal(&self) -> Result<i64> {
+        let v: Option<String> =
+            self.conn.query_row("SELECT value FROM settings WHERE key = 'listen_goal'", [], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(30))
+    }
+
+    pub fn set_listening_goal(&self, minutes: i64) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('listen_goal', ?1)", [minutes.to_string()])?;
+        Ok(())
     }
 
     fn segments_where(&self, sql_tail: &str, p: impl rusqlite::Params) -> Result<Vec<Segment>> {
@@ -1007,6 +1060,39 @@ mod tests {
         assert!(store.pregen(&k).unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listening_record_and_chapter_lengths() {
+        let dir = std::env::temp_dir().join(format!("auris-test-listen-{}", std::process::id()));
+        let mut store = Store::open(&dir.join("t.db")).unwrap();
+        let k = BookKey::new("main", 5);
+        let chapters = vec![
+            clean::Chapter {
+                title: "一".into(),
+                level: 0,
+                paras: vec![clean::Para { kind: BlockKind::Para, sentences: clean::split_block("甲乙丙。丁戊。", Lang::Zh) }],
+            },
+            clean::Chapter {
+                title: "二".into(),
+                level: 0,
+                paras: vec![clean::Para { kind: BlockKind::Para, sentences: clean::split_block("己。", Lang::Zh) }],
+            },
+        ];
+        store.save_import(&k, "书", Lang::Zh, &Source { path: "a.epub".into(), size: 1, mtime: 2 }, &chapters).unwrap();
+        let chars: Vec<i64> = store.outline(&k).unwrap().iter().map(|c| c.chars).collect();
+        assert!(chars[0] > chars[1] && chars[1] > 0, "{chars:?}");
+
+        store.add_listening("2026-11-06", &k, 600).unwrap();
+        store.add_listening("2026-11-07", &k, 120).unwrap();
+        store.add_listening("2026-11-07", &BookKey::new("en", 1), 60).unwrap();
+        store.add_listening("2026-11-07", &k, 30).unwrap();
+        let days: Vec<(String, i64)> = store.listening_days().unwrap().into_iter().map(|d| (d.day, d.seconds)).collect();
+        assert_eq!(days, [("2026-11-06".to_string(), 600), ("2026-11-07".to_string(), 210)]);
+        assert_eq!(store.listening_goal().unwrap(), 30);
+        store.set_listening_goal(45).unwrap();
+        assert_eq!(store.listening_goal().unwrap(), 45);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

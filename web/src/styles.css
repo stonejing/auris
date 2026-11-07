@@ -2252,3 +2252,147 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* --- Listening record (library) --- */
+
+.listen-card {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px 20px;
+  margin-bottom: 22px;
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.listen-ring {
+  width: 84px;
+  height: 84px;
+  flex: none;
+}
+
+.listen-ring circle {
+  fill: none;
+  stroke-width: 7;
+}
+
+.listen-ring .track {
+  stroke: var(--surface-2);
+}
+
+.listen-ring .fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dasharray 0.6s ease;
+}
+
+.listen-ring .fill.done {
+  stroke: #5f8f4e;
+}
+
+.listen-ring text {
+  text-anchor: middle;
+  fill: var(--text);
+}
+
+.listen-ring .big {
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.listen-ring .unit {
+  font-size: 9px;
+  fill: var(--muted);
+}
+
+.listen-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.listen-head {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.listen-text .streak {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.listen-text .goal select {
+  font-size: 12px;
+}
+
+.listen-text button.link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+}
+
+.listen-text button.link:hover {
+  color: var(--accent);
+}
+
+.listen-week {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex: none;
+}
+
+.listen-day {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.listen-day .today {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.listen-bar {
+  display: flex;
+  align-items: flex-end;
+  width: 12px;
+  height: 56px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.listen-bar > div {
+  width: 100%;
+  border-radius: 6px;
+  background: var(--accent);
+  opacity: 0.75;
+}
+
+.listen-bar > div.done {
+  background: #5f8f4e;
+  opacity: 1;
+}
+
+@media (max-width: 640px) {
+  .listen-card {
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 14px 16px;
+  }
+
+  .listen-week {
+    width: 100%;
+    justify-content: space-between;
+  }
+}

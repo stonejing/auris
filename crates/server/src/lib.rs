@@ -202,6 +202,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/books/{lib}/{id}/tts/{seq}", get(tts_clip))
         .route("/books/{lib}/{id}/progress", get(get_progress).put(put_progress))
         .route("/books/{lib}/{id}/rate", put(put_book_rate))
+        .route("/books/{lib}/{id}/listened", post(add_listened))
+        .route("/listening", get(listening))
+        .route("/listening/goal", put(put_listening_goal))
         .route("/books/{lib}/{id}/notes", get(list_notes).post(add_note))
         .route("/books/{lib}/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
         .route("/pregen", get(pregen_queue))
@@ -517,6 +520,53 @@ struct ProgressBody {
 async fn put_progress(State(s): S, Path(p): KeyPath, Json(body): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
     s.store.lock().unwrap().set_progress(&key(p), body.seq)?;
     s.sync_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ListenedBody {
+    /// The listener's calendar day, `YYYY-MM-DD`: the browser knows its time zone.
+    day: String,
+    seconds: i64,
+}
+
+async fn add_listened(State(s): S, Path(p): KeyPath, Json(body): Json<ListenedBody>) -> Result<StatusCode, ApiError> {
+    let day_ok = body.day.len() == 10
+        && body.day.char_indices().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
+    if !day_ok {
+        return Err(ApiError::unprocessable("day must be YYYY-MM-DD"));
+    }
+    if !(1..=3600).contains(&body.seconds) {
+        return Err(ApiError::unprocessable("seconds must be between 1 and 3600"));
+    }
+    s.store.lock().unwrap().add_listening(&body.day, &key(p), body.seconds)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct ListeningView {
+    days: Vec<auris_core::store::ListenDay>,
+    goal_minutes: i64,
+    /// Books listened to the last sentence.
+    finished: usize,
+}
+
+async fn listening(State(s): S) -> ApiResult<ListeningView> {
+    let store = s.store.lock().unwrap();
+    let finished = store.all_progress()?.iter().filter(|p| p.total > 0 && p.seq + 1 >= p.total).count();
+    Ok(Json(ListeningView { days: store.listening_days()?, goal_minutes: store.listening_goal()?, finished }))
+}
+
+#[derive(Deserialize)]
+struct GoalBody {
+    minutes: i64,
+}
+
+async fn put_listening_goal(State(s): S, Json(body): Json<GoalBody>) -> Result<StatusCode, ApiError> {
+    if !(5..=600).contains(&body.minutes) {
+        return Err(ApiError::unprocessable("minutes must be between 5 and 600"));
+    }
+    s.store.lock().unwrap().set_listening_goal(body.minutes)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

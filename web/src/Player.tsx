@@ -597,6 +597,8 @@ export function Player({
 
   const total = engine.outline.total;
   const pct = total > 0 ? ((state.seq + 1) / total) * 100 : 0;
+  // Worked out again on every sentence and rate change, which re-render this.
+  const left = engine.timeLeft();
   const away = !follow || viewIdx !== null;
 
   return (
@@ -865,7 +867,14 @@ export function Player({
             <div className="now-text">
               <div className="small">{chInfo?.title}</div>
               <div className="muted small">
-                {state.error ? <span className="err">{state.error}</span> : `${Math.round(pct)}% · ${state.seq + 1}/${total}`}
+                {state.error ? (
+                  <span className="err">{state.error}</span>
+                ) : (
+                  <span title={`第 ${state.seq + 1} / ${total} 句`}>
+                    {Math.round(pct)}%
+                    {left && ` · 本章还剩${duration(left.chapter)} · 全书还剩${duration(left.book)}`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -887,7 +896,12 @@ export function Player({
             </button>
           </div>
           <div className="rate">
-            <SleepButton sleep={state.sleep} chapter={chIdx} onChange={(s) => engine.setSleep(s)} />
+            <SleepButton
+              sleep={state.sleep}
+              chapter={chIdx}
+              chapterLeft={left?.chapter ?? null}
+              onChange={(s) => engine.setSleep(s)}
+            />
             <button className="icon-btn small" onClick={() => changeRate(-0.1)} aria-label="减速">
               −
             </button>
@@ -906,7 +920,28 @@ export function Player({
 
 const SLEEP_MINUTES = [15, 30, 60];
 
-function SleepButton({ sleep, chapter, onChange }: { sleep: Sleep; chapter: number; onChange: (s: Sleep) => void }) {
+/** A length of time as a listener says it: "8 分钟", "6 小时 20 分". */
+export function duration(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 1) return "不到 1 分钟";
+  if (minutes < 60) return ` ${minutes} 分钟`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m ? ` ${h} 小时 ${m} 分` : ` ${h} 小时`;
+}
+
+function SleepButton({
+  sleep,
+  chapter,
+  chapterLeft,
+  onChange,
+}: {
+  sleep: Sleep;
+  chapter: number;
+  /** Seconds left in the chapter, if known. */
+  chapterLeft: number | null;
+  onChange: (s: Sleep) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [, tick] = useState(0);
 
@@ -957,7 +992,7 @@ function SleepButton({ sleep, chapter, onChange }: { sleep: Sleep; chapter: numb
             className={sleep?.kind === "chapter" ? "on" : ""}
             onClick={() => choose({ kind: "chapter", chapter })}
           >
-            播完本章
+            播完本章{chapterLeft !== null && <span className="muted">（约{duration(chapterLeft)}）</span>}
           </button>
         </div>
       )}

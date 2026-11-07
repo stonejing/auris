@@ -42,6 +42,21 @@ export interface ChapterInfo {
   count: number;
   /** Depth in the table of contents: 0 top level, 1 a chapter inside a part, … */
   level: number;
+  /** Characters the narrator speaks in it (the desktop app; absent on the cloud). */
+  chars?: number;
+}
+
+/** Seconds listened on one calendar day (`YYYY-MM-DD`). */
+export interface ListenDay {
+  day: string;
+  seconds: number;
+}
+
+export interface Listening {
+  days: ListenDay[];
+  goal_minutes: number;
+  /** Books listened to the end. */
+  finished: number;
 }
 
 export interface Outline {
@@ -495,6 +510,16 @@ export const api = {
   clip: (key: string, seq: number) => request<Clip>(`/books/${key}/tts/${seq}`).then((c) => ({ ...c, url: apiUrl(c.url) })),
   saveProgress: (key: string, seq: number) => put(`/books/${key}/progress`, { seq }),
   saveBookRate: (key: string, rate: number | null) => put(`/books/${key}/rate`, { rate }),
+  listening: () => request<Listening>("/listening"),
+  /** `keepalive`, so the last minute still arrives when the page is closing. */
+  addListened: (key: string, day: string, seconds: number) =>
+    request<void>(`/books/${key}/listened`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ day, seconds }),
+      keepalive: true,
+    }),
+  setListeningGoal: (minutes: number) => put("/listening/goal", { minutes }),
   settings: () => request<SettingsView>("/settings"),
   saveSettings: (s: Settings) => put("/settings", s),
   notes: (key: string) => request<Note[]>(`/books/${key}/notes`),

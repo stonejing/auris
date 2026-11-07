@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { api, asset, caps, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
+import { ListeningCard } from "./ListeningCard";
 import { Icon } from "./icons";
 
 /** Sidebar selection, encoded as `<group>:<key>` (e.g. `lang:zh`, `lib:main`, `series:牛津通识读本`). */
@@ -259,6 +260,8 @@ export function Library({
             onChange={(e) => setQuery(e.target.value)}
           />
         </header>
+
+        {caps.desktop && !query && prefs.shelf === "shelf:all" && <ListeningCard />}
 
         {recent.length > 0 && !query && prefs.shelf === "shelf:all" && (
           <section>
