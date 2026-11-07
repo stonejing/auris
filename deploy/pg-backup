@@ -1,0 +1,22 @@
+#!/bin/bash
+# Nightly: dump every application database into /var/backups/pg/<date>/, keep 14 days here, then
+# mirror the folder (and Auris's premium narration) to oracle-network. The copy is best-effort: a
+# failure there leaves today's local dumps in place and makes the unit fail, so it shows up.
+#
+# Installed on oracle-test as /usr/local/sbin/pg-backup, run by pg-backup.timer. On oracle-network,
+# ~ubuntu/.ssh/authorized_keys lets oracle-test's /root/.ssh/backup_ed25519 only write there:
+#   command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ssh-ed25519 AAAA… oracle-test backup
+set -euo pipefail
+root=/var/backups/pg
+day=$(date -u +%F)
+mkdir -p "$root/$day"
+for db in happypath auris; do
+  sudo -u postgres pg_dump -Fc "$db" > "$root/$day/$db.dump.tmp"
+  mv "$root/$day/$db.dump.tmp" "$root/$day/$db.dump"
+done
+find "$root" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -r -- {} +
+ssh_cmd="ssh -i /root/.ssh/backup_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+rsync -a --delete -e "$ssh_cmd" "$root/" ubuntu@150.230.63.66:pg/
+if [ -d /var/lib/auris/media/clips/premium ]; then
+  rsync -a -e "$ssh_cmd" /var/lib/auris/media/clips/premium/ ubuntu@150.230.63.66:premium/
+fi

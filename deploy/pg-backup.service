@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up PostgreSQL databases and Auris narration
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pg-backup

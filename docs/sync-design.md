@@ -145,7 +145,7 @@ oracle-test 还剩 34G。
 
 | 目录 | 内容 | 能不能清理 |
 |---|---|---|
-| `/var/lib/auris/media/clips/premium/<owner>/` | 桌面版上传的 Lark 音频，由 `/api/narration/<key>.mp3` 发 | **不能自动清理**，要备份（备份还没做） |
+| `/var/lib/auris/media/clips/premium/<owner>/` | 桌面版上传的 Lark 音频，由 `/api/narration/<key>.mp3` 发 | **不能自动清理**；每晚的 `pg-backup`（`deploy/pg-backup`）把它同步到 oracle-network 的 `~/backups/oracle-test/premium/`，只增不删 |
 | `/var/lib/auris/media/clips/` | 云端合成的 Edge 音频 | 按最近使用时间清理，上限 8G（清理还没做） |
 | `/var/lib/auris/media/packs/` | 章节包 | 随时可以重新拼接，上限 8G |
 
@@ -237,7 +237,7 @@ ios              新增：SwiftUI App，用 XcodeGen 的 project.yml 生成 Xcod
 |---|---|---|
 | **P0 基础设施** | 域名 auris.forgotway.com；数据库 auris；每晚备份到 oracle-network；为 forgotway 注册 Mac mini 上的 runner | — |
 | **P1 云端和同步** | `crates/cloud` 和 `crates/proto`；桌面版推送书、同步进度和笔记；网页版在线播放（Edge 走云端）；设备 token；`cloud.yml` 自动部署 | 手机先用 Safari 在线听，进度和电脑同步 |
-| **P2 精品音频** | 已完成：桌面版把预生成队列里的书已生成的句子编码成 MP3 后上传（`crates/server/src/narration.rs`，每 5 分钟看一次），云端优先播放；磁盘低于 5G 拒收。还没做：章节包、远程预生成队列、`clips/premium` 的备份 | 各端都能听到 Lark 生成的精品朗读 |
+| **P2 精品音频** | 已完成：桌面版把预生成队列里的书已生成的句子编码成 MP3 后上传（`crates/server/src/narration.rs`，每 5 分钟看一次），云端优先播放；磁盘低于 5G 拒收。`clips/premium` 随每晚的 `pg-backup` 同步到 oracle-network（要先做完第 12 节第 3 步）。还没做：章节包、远程预生成队列 | 各端都能听到 Lark 生成的精品朗读 |
 | **P3 iOS 第一版** | 书架、章节包播放、锁屏、离线下载、同步；TestFlight | iPhone 上离线连续听书 |
 | **P4 扩展** | 接入云端 TTS 服务、睡眠定时、CarPlay、翻译和 HappyPath | — |
 
@@ -262,7 +262,7 @@ P1 已知的不足：
 
 - **oracle-test**：
   - `auris` 库和角色，另有测试用的 `auris_dev`；
-  - 每晚的备份（`pg-backup.timer`，UTC 19:30）；
+  - 每晚的备份（`pg-backup.timer`，UTC 19:30，脚本和单元文件在 `deploy/`）：数据库转储先留在本机 `/var/backups/pg/`（14 天），再和精品朗读音频一起 rsync 到 oracle-network。**截至 2026-11-07，同步到 oracle-network 每晚都失败（Permission denied），因为下面第 3 步还没做；在那之前，转储和音频都只有 oracle-test 本机这一份。**
   - `auris.service` 已在 127.0.0.1:18097 运行；
   - 第一个管理员账号 `stonejing`；
   - nginx 配置放在 `sites-available/auris`，还没启用。
