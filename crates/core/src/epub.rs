@@ -162,11 +162,16 @@ pub fn read(path: &Path) -> Result<Document> {
             walker.walk(*body);
         }
         walker.flush();
-        if walker.is_toc_page() {
-            continue;
-        }
-
+        let toc_page = walker.is_toc_page();
         let mut events = walker.events;
+        if toc_page {
+            // Mostly links: not read. The TOC entries it holds stay, as titles
+            // over what follows (a play's title page with its scene list).
+            events.retain(|e| matches!(e, Event::Chapter(..)));
+            if events.is_empty() && starts.is_empty() {
+                continue;
+            }
+        }
         // A part's title page left out of the TOC, when the TOC names that
         // part elsewhere: its title is read there.
         if trust_toc
@@ -206,20 +211,80 @@ pub fn read(path: &Path) -> Result<Document> {
     // A chapter holding nothing but its own title is a line of an in-book TOC,
     // unless entries nested under it follow ("ACT I" before its scenes): then
     // it stays, as its heading, to hold them in the table of contents.
-    let mut kept: Vec<RawChapter> = Vec::with_capacity(chapters.len());
-    for i in 0..chapters.len() {
-        let parent = chapters.get(i + 1).is_some_and(|next| next.level > chapters[i].level);
-        let c = &chapters[i];
-        let empty = match c.blocks.as_slice() {
+    // A "Contents" entry counts as one too: its list is not for reading aloud.
+    let empty: Vec<bool> = chapters
+        .iter()
+        .map(|c| match c.blocks.as_slice() {
             [] => true,
             [only] => c.title.as_deref() == Some(only.text.replace('\n', " ").as_str()),
-            _ => false,
-        };
-        if !empty {
-            kept.push(c.clone());
-        } else if parent && let Some(title) = &c.title {
+            _ => is_contents(c.title.as_deref().unwrap_or("")),
+        })
+        .collect();
+    let parent = |i: usize| chapters.get(i + 1).is_some_and(|next| next.level > chapters[i].level);
+    // A title alone at its own level, with full entries after it, heads them
+    // when a book has several such: the plays of a complete works, whose TOC
+    // lists "THE TRAGEDY OF HAMLET" beside its acts rather than above them.
+    // Title-only entries right after it at its level (the play's own
+    // "Contents") are part of it, and are dropped. So is a title holding its
+    // own "Contents" beneath it, with its acts again beside it.
+    let lone = |i: usize| empty[i] && !parent(i);
+    let titled_contents = |i: usize| chapters.get(i).is_some_and(|c| is_contents(c.title.as_deref().unwrap_or("")));
+    let group = |i: usize| {
+        let level = chapters[i].level;
+        if titled_contents(i) {
+            return false;
+        }
+        let mut j = i + 1;
+        if lone(i) {
+            if i > 0 && lone(i - 1) && chapters[i - 1].level == level {
+                return false;
+            }
+            while j < chapters.len() && lone(j) && chapters[j].level == level {
+                j += 1;
+            }
+        } else if parent(i) && titled_contents(i + 1) {
+            while j < chapters.len() && chapters[j].level > level {
+                j += 1;
+            }
+        } else {
+            return false;
+        }
+        // Heading at least two entries at its level ("SCENE: England" before
+        // a lone prologue is a line of the play, not a heading over it).
+        // It ends where the next lone title at its level starts the next one,
+        // and what it heads has parts of its own (acts holding scenes).
+        let span: Vec<&RawChapter> = chapters[j..]
+            .iter()
+            .enumerate()
+            .take_while(|&(k, n)| n.level > level || (n.level == level && !lone(j + k)))
+            .map(|(_, n)| n)
+            .collect();
+        span.iter().filter(|n| n.level == level).count() >= 2 && span.iter().any(|n| n.level > level)
+    };
+    let mut groups: HashMap<i64, usize> = HashMap::new();
+    for i in (0..chapters.len()).filter(|&i| group(i)) {
+        *groups.entry(chapters[i].level).or_default() += 1;
+    }
+    let is_group = |i: usize| group(i) && groups[&chapters[i].level] >= 2;
+    let mut kept: Vec<RawChapter> = Vec::with_capacity(chapters.len());
+    // Open groups: (level, still inside the heading's own subtree).
+    let mut open: Vec<(i64, bool)> = Vec::new();
+    for i in 0..chapters.len() {
+        let c = &chapters[i];
+        // A group ends at an entry above it, or at the next group beside it.
+        open.retain(|&(l, _)| c.level > l || (c.level == l && !is_group(i)));
+        for g in open.iter_mut().filter(|g| g.0 == c.level) {
+            g.1 = false;
+        }
+        let level = c.level + open.iter().filter(|&&(l, own)| c.level == l || !own).count() as i64;
+        if is_group(i) {
+            open.push((c.level, true));
+        }
+        if !empty[i] {
+            kept.push(RawChapter { level, ..c.clone() });
+        } else if (parent(i) || is_group(i)) && let Some(title) = &c.title {
             let heading = RawBlock { kind: BlockKind::Heading, text: title.clone() };
-            kept.push(RawChapter { title: c.title.clone(), level: c.level, blocks: vec![heading] });
+            kept.push(RawChapter { title: c.title.clone(), level, blocks: vec![heading] });
         }
     }
     let mut chapters = kept;
@@ -372,7 +437,7 @@ fn parse_nav(text: &str, base_dir: &str) -> Vec<TocEntry> {
         .filter(|e| e.value().name() == "a")
         .filter_map(|a| {
             let href = a.value().attr("href")?;
-            let label = collapse(&a.text().collect::<String>());
+            let label = toc_label(&a.text().collect::<String>());
             let lists = a
                 .ancestors()
                 .take_while(|n| n.id() != nav.id())
@@ -400,7 +465,7 @@ fn parse_ncx(text: &str, base_dir: &str) -> Vec<TocEntry> {
                 .find(|c| c.tag_name().name() == "text")?
                 .text()?;
             let src = np.children().find(|c| c.tag_name().name() == "content")?.attribute("src")?;
-            let label = collapse(label);
+            let label = toc_label(label);
             let depth = np.ancestors().filter(|n| n.tag_name().name() == "navPoint").count() as i64 - 1;
             (!label.is_empty()).then(|| TocEntry { target: toc_key(base_dir, src), label, depth })
         })
@@ -413,6 +478,25 @@ static CHAPTER_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::ne
 
 fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A TOC line as shown. Some carry the caption of the picture set before the
+/// heading ("He rode a black horse. CHAPTER III."): the heading is kept.
+fn toc_label(s: &str) -> String {
+    let s = collapse(s);
+    match CAPTIONED_HEADING.captures(&s) {
+        Some(c) => c[1].to_string(),
+        None => s,
+    }
+}
+
+static CAPTIONED_HEADING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^.+?[.!?’”]\s+((?:CHAPTER|Chapter|BOOK|Book|PART|Part|STAVE|Stave|LETTER|Letter)\s+(?:[0-9]+|[IVXLC]+)\b.{0,60})$").unwrap()
+});
+
+fn is_contents(title: &str) -> bool {
+    let t = squash(title).to_lowercase();
+    matches!(t.as_str(), "contents" | "tableofcontents" | "目录" | "目錄")
 }
 
 /// Text without any whitespace, for comparing titles set on one or two lines.
@@ -781,6 +865,15 @@ mod tests {
         assert!(!is_body_anchor(&doc, "r2"));
         assert!(!is_body_anchor(&doc, "n2"));
         assert!(!is_body_anchor(&doc, "missing"));
+    }
+
+    #[test]
+    fn drops_picture_captions_from_toc_labels() {
+        assert_eq!(toc_label("He rode a black horse. CHAPTER III."), "CHAPTER III.");
+        assert_eq!(toc_label("I hope Mr. Bingley will like it.  CHAPTER II."), "CHAPTER II.");
+        assert_eq!(toc_label("Chapter I. The Beginning"), "Chapter I. The Beginning");
+        assert_eq!(toc_label("Mr. Darcy"), "Mr. Darcy");
+        assert!(is_contents("Table of Contents") && is_contents("目 录") && !is_contents("Contents of the Dead Man's Pocket"));
     }
 
     #[test]
