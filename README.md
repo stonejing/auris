@@ -2,6 +2,9 @@
 
 个人听书系统：读取 Calibre 书库，把 EPUB 清洗成适合朗读的句子，用 TTS 逐句朗读，并高亮当前句。设计见 [docs/design.md](docs/design.md)。
 
+- 官网：https://auris.forgotway.com
+- 下载：到 [Releases](https://github.com/stonejing/auris/releases/latest) 下载 `Auris_<版本>_x64-setup.exe`，双击安装。旁边的 `.sha256` 是校验和。
+
 ## 语音
 
 - 快速语音：边听边生成。默认是 Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），带逐词时间戳用来高亮；也可以选「Lark · 模型 · 声音」，由 Lark 在显卡上现场合成（只高亮整句，MOSS-Nano 最快，CosyVoice 一般跟不上实时）；
@@ -25,12 +28,14 @@ cargo run -p auris-server                # 或者只跑服务，浏览器打开 
 
 ## 发版
 
-`.forgejo/workflows/release.yml`：推 `v*` 标签就在 Windows runner 上构建前端（`web/dist` 会嵌进 release 版的 auris-server），再用 `npx @tauri-apps/cli@2.12.4 build` 打 NSIS 安装包，把安装包和它的 `.sha256` 传到 Forgejo 上这个标签的发布里（没有就新建，标签带 `-` 算预发布；重跑会替换同名文件）。标签必须和 `src-tauri/tauri.conf.json`、根 `Cargo.toml` 的版本一致，否则直接失败。
+代码在 GitHub 上（[stonejing/auris](https://github.com/stonejing/auris)），构建和发布也只在那里跑；git.forgotway.com 上的是镜像，不构建。
+
+`.github/workflows/build.yml`：推 master 和 PR 就跑测试、构建前端（`web/dist` 会嵌进 release 版的 auris-server），再用 `npx @tauri-apps/cli@2.12.4 build` 打 NSIS 安装包，留在那次运行的 Artifacts 里；推 `v*` 标签再把安装包和它的 `.sha256` 发到 GitHub Releases（没有就新建，标签带 `-` 算预发布；重跑会替换同名文件）。标签和三处版本号必须一致，否则直接失败。官网的下载按钮自动指向最新的发布，发版不用改官网。
 
 1. 改版本号：`src-tauri/tauri.conf.json`、`Cargo.toml`（workspace）、`web/package.json`，提交
-2. `git tag v0.2.0 && git push origin master v0.2.0`
+2. `git tag v<版本>`，再 `git push github master v<版本>`
 
-Runner 是 git.forgotway.com 实例级共享的 Windows runner（标签 `windows-x64`，host 模式），和 burrow 等仓库共用，同时只跑一个任务。runner 账户只有 Windows PowerShell 5.1、Git、VS C++ 工具和 NSIS；Node 由 `setup-node` 装，Rust 由工作流用 rustup 装在 runner 账户的 `.cargo`。Cargo 的 target 放在 `%USERPROFILE%\.cache\auris\target`，不随每次运行清掉。上传用自动 token；如果它没有建发布的权限，在仓库 Secrets 里加一个有仓库写权限的 `RELEASE_TOKEN`。
+`.github/workflows/cloud.yml`：master 上云端、网页或官网有改动时，部署 Auris Cloud 到 oracle-test，把官网和网页版发布到 Cloudflare Pages。要用到的 Secrets 见 [docs/sync-design.md](docs/sync-design.md) 第 12 节；没设置时只构建和测试，并给出警告。
 
 ## 配置
 
@@ -73,3 +78,7 @@ cargo run --release -p auris-core --example dump -- "<书库路径>" [book_id]  
 ```
 
 快捷键：空格 播放/暂停，←/→ 上一句/下一句，PageUp/PageDown 上一章/下一章。
+
+## 许可证
+
+[GPL-3.0](LICENSE)

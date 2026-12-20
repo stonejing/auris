@@ -32,6 +32,7 @@
     </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/site.css" />
+    <script src="/download.js" defer></script>
   </head>
   <body>
     <header class="nav">
@@ -56,10 +57,11 @@
             Auris 把 Calibre 里的电子书清洗成适合朗读的句子，用自然的语音一句一句读出来，读到哪句亮到哪句。在电脑上开始，在路上用 iPhone 接着听，回到浏览器还在原来的地方。
           </p>
           <div class="hero-actions">
-            <a class="btn primary" href="/app/">打开网页版</a>
-            <a class="btn ghost" href="#features">看看能做什么</a>
+            <a class="btn primary" href="https://github.com/stonejing/auris/releases/latest" data-download>下载 Windows 版</a>
+            <a class="btn ghost" href="/app/">打开网页版</a>
           </div>
-          <p class="hero-note">账号由管理员创建，没有公开注册。</p>
+          <p class="hero-note" data-version>Windows x64 · 免费开源</p>
+          <p class="hero-note">桌面版不用账号就能听；网页版和云同步的账号由管理员创建，没有公开注册。</p>
         </div>
         <div class="hero-art" aria-hidden="true">
           <figure class="phone back"><img src="/img/library.webp" alt="" loading="lazy" width="414" height="900" /></figure>
@@ -110,7 +112,7 @@
             <span class="step">1</span>
             <div>
               <h3>电脑上的 Auris 读你的 Calibre 书库</h3>
-              <p>在 Windows 上安装桌面版，它只读不改你的书库。</p>
+              <p>在 Windows 上<a href="https://github.com/stonejing/auris/releases/latest" data-download>安装桌面版</a>，它只读不改你的书库。</p>
             </div>
           </li>
           <li>
@@ -129,13 +131,15 @@
           </li>
         </ol>
         <div class="how-cta">
-          <a class="btn primary" href="/app/">打开网页版</a>
+          <a class="btn primary" href="https://github.com/stonejing/auris/releases/latest" data-download>下载 Windows 版</a>
+          <a class="btn ghost" href="/app/">打开网页版</a>
         </div>
       </section>
     </main>
 
     <footer class="foot">
       <span>Auris · forgotway</span>
+      <a href="https://github.com/stonejing/auris">GitHub</a>
       <span>私人服务 · 账号由管理员创建</span>
     </footer>
   </body>

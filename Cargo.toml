@@ -5,6 +5,7 @@ members = ["crates/core", "crates/proto", "crates/server", "crates/cloud", "src-
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [profile.release]
 codegen-units = 1

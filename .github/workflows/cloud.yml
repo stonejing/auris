@@ -1,0 +1,110 @@
+# Deploys Auris Cloud whenever master changes it (docs/sync-design.md §12):
+#   api    builds auris-cloud and installs it on oracle-test (auris-api.forgotway.com)
+#   pages  builds the landing page and the web app and publishes them to Cloudflare Pages
+#          (auris.forgotway.com, project "auris")
+#
+# Secrets. Without them the jobs still build and test, and warn that nothing was deployed:
+#   ORACLE_TEST_DEPLOY_KEY   a private SSH key that oracle-test's ubuntu account allows to run
+#                            /usr/local/sbin/auris-deploy and nothing else (see deploy/auris-deploy)
+#   ORACLE_TEST_HOST         oracle-test's address
+#   ORACLE_TEST_KNOWN_HOSTS  its host keys, as lines of a known_hosts file
+#   CLOUDFLARE_API_TOKEN     a token with Cloudflare Pages: Edit
+name: Cloud
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "crates/**"
+      - "web/**"
+      - "site/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deploy/**"
+      - ".github/workflows/cloud.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-deploy
+  cancel-in-progress: false
+
+jobs:
+  api:
+    if: github.server_url == 'https://github.com' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    # oracle-test runs Ubuntu 22.04, so the binary has to link against that glibc.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git openssh-client pkg-config
+
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust
+        run: |
+          set -o pipefail
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: cargo test --locked -p auris-proto -p auris-cloud
+
+      - name: Build Auris Cloud
+        run: cargo build --locked --release -p auris-cloud
+
+      - name: Deploy to oracle-test
+        env:
+          DEPLOY_KEY: ${{ secrets.ORACLE_TEST_DEPLOY_KEY }}
+          DEPLOY_HOST: ${{ secrets.ORACLE_TEST_HOST }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_TEST_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::warning::ORACLE_TEST_DEPLOY_KEY is not set: auris-cloud was not deployed"
+            exit 0
+          fi
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp target/release/auris-cloud "$stage/server"
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$stage/key")
+          printf '%s\n' "$KNOWN_HOSTS" > "$stage/known_hosts"
+          tar -czf - -C "$stage" server \
+            | ssh -i "$stage/key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                -o UserKnownHostsFile="$stage/known_hosts" "ubuntu@$DEPLOY_HOST"
+
+  pages:
+    if: github.server_url == 'https://github.com' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Build the web app and the landing page
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build:cloud
+          node site/build.mjs
+
+      - name: Publish to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 9e0cf0f6aefc212c634418dc480049cd
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN is not set: the site was not published"
+            exit 0
+          fi
+          npx --yes wrangler@4 pages deploy site/dist --project-name auris --branch main

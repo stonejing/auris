@@ -6,7 +6,10 @@
 # Installed on oracle-test as /usr/local/sbin/pg-backup, run by pg-backup.timer. On oracle-network,
 # ~ubuntu/.ssh/authorized_keys lets oracle-test's /root/.ssh/backup_ed25519 only write there:
 #   command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ssh-ed25519 AAAA… oracle-test backup
+#
+# BACKUP_TARGET (user@host of oracle-network) comes from /etc/pg-backup.env, which pg-backup.service reads.
 set -euo pipefail
+: "${BACKUP_TARGET:?set it in /etc/pg-backup.env}"
 root=/var/backups/pg
 day=$(date -u +%F)
 mkdir -p "$root/$day"
@@ -16,7 +19,7 @@ for db in happypath auris; do
 done
 find "$root" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -r -- {} +
 ssh_cmd="ssh -i /root/.ssh/backup_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-rsync -a --delete -e "$ssh_cmd" "$root/" ubuntu@150.230.63.66:pg/
+rsync -a --delete -e "$ssh_cmd" "$root/" "$BACKUP_TARGET:pg/"
 if [ -d /var/lib/auris/media/clips/premium ]; then
-  rsync -a -e "$ssh_cmd" /var/lib/auris/media/clips/premium/ ubuntu@150.230.63.66:premium/
+  rsync -a -e "$ssh_cmd" /var/lib/auris/media/clips/premium/ "$BACKUP_TARGET:premium/"
 fi

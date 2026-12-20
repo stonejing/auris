@@ -199,6 +199,10 @@ main {
   font-size: 13px;
 }
 
+.hero-note + .hero-note {
+  margin-top: 4px;
+}
+
 .hero-art {
   position: relative;
   height: clamp(460px, 52vw, 620px);
@@ -332,9 +336,18 @@ section h2 {
   font-size: 15px;
 }
 
+.how p a,
+.foot a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .how-cta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
   margin-top: 48px;
-  text-align: center;
 }
 
 /* ---------- footer ---------- */

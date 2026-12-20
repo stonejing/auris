@@ -1,0 +1,110 @@
+# Builds the Windows installer. Every push to master and every pull request keeps it as an artifact of the
+# run; a v* tag also publishes it as a release. The jobs only run on GitHub: the mirror on
+# git.forgotway.com would otherwise pick this file up too.
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  windows:
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Check the versions match
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $cargo = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $web = (Get-Content web/package.json -Raw | ConvertFrom-Json).version
+          if ($tauri -ne $cargo -or $web -ne $cargo) {
+            throw "Versions differ: Cargo.toml $cargo, tauri.conf.json $tauri, web/package.json $web"
+          }
+          if ($env:REF_TYPE -eq "tag" -and $env:REF_NAME -ne "v$cargo") {
+            throw "Tag $env:REF_NAME doesn't match the version ($cargo)"
+          }
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+
+      # auris-server embeds web/dist into release builds, so the UI has to be built before Cargo runs.
+      - name: Build the web UI
+        run: |
+          npm --prefix web ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          npm --prefix web run build
+          if ($LASTEXITCODE -ne 0) { throw "web build failed" }
+
+      - name: Test
+        run: |
+          cargo test --locked -p auris-core -p auris-proto -p auris-server
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+
+      # The repo has no Tauri CLI of its own; this one matches the tauri 2.12 crate in Cargo.lock.
+      - name: Build the installer
+        run: |
+          npx --yes @tauri-apps/cli@2.12.4 build -- --locked
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+          $exe = @(Get-ChildItem target\release\bundle\nsis\*-setup.exe)
+          if ($exe.Count -ne 1) { throw "Expected one installer, found $($exe.Count)" }
+          "$((Get-FileHash $exe[0] -Algorithm SHA256).Hash.ToLower())  $($exe[0].Name)" | Set-Content "$($exe[0]).sha256" -NoNewline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: target/release/bundle/nsis/
+          if-no-files-found: error
+
+  release:
+    if: github.server_url == 'https://github.com' && github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+          path: bundle
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Re-running the job replaces what an earlier run uploaded.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" bundle/* --clobber
+          else
+            pre=""
+            case "$TAG" in *-*) pre="--prerelease" ;; esac
+            gh release create "$TAG" bundle/* --verify-tag --title "Auris $TAG" --generate-notes $pre
+          fi

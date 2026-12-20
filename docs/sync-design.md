@@ -193,16 +193,11 @@ systemd 单元 `auris.service`：`User=ubuntu`、`127.0.0.1:18097`（18090 已�
 
 ### 7.1 CI/CD
 
-git.forgotway.com 上现有的 runner：
+代码和 CI 都在 GitHub（`stonejing/auris`），用 GitHub 自带的 runner；git.forgotway.com 上的只是镜像，工作流限定在 github.com 上跑。
 
-- `windows-x64`：整个实例共享，auris 现在的 Windows 发版用的就是它；
-- `macos-arm64` 和 `linux-x64`：都在 Mac mini 上（Linux 跑在 OrbStack 里），但**只注册到了 specola 组织**。auris 在 forgotway 用户名下，用不了这两个 runner。
-
-需要做的：
-
-1. 在 Mac mini 上为 forgotway 再注册一个 runner（或者改成实例级别），复用 `specola/scripts/ci_forgejo_runner_macos.sh` 和 `ci_forgejo_runner_orbstack.sh`，换一个 runner 名字和 LaunchDaemon 的 label，标签不变。
-2. `.forgejo/workflows/cloud.yml`（已写好）：master 上云端、网页或落地页有改动时触发。`api` 任务在 `linux-x64` 上编译 `auris-cloud`，通过只能运行 `auris-deploy` 的部署密钥装到 oracle-test，启动失败自动回滚；`pages` 任务构建网页版和落地页，发布到 Cloudflare Pages。
-3. 新增 `.forgejo/workflows/ios.yml`：在 `macos-arm64` 上运行。runner 是 LaunchDaemon，没有登录会话，所以每次任务都要用 `security create-keychain` 临时建一个钥匙串，导入 secret 里的证书和描述文件，签名后上传到 TestFlight（需要付费开发者账号，见第 10 节）。
+1. `.github/workflows/build.yml`：Windows 安装包，见 README 的「发版」。
+2. `.github/workflows/cloud.yml`：master 上云端、网页或落地页有改动时触发。`api` 任务在 Ubuntu 22.04 容器里（和 oracle-test 的 glibc 一致）编译 `auris-cloud`，通过只能运行 `auris-deploy` 的部署密钥装到 oracle-test，启动失败自动回滚；`pages` 任务构建网页版和落地页，发布到 Cloudflare Pages。
+3. iOS 还没有工作流：需要在 macOS runner 上用 `security create-keychain` 临时建一个钥匙串，导入 secret 里的证书和描述文件，签名后上传到 TestFlight（需要付费开发者账号，见第 10 节）。
 
 ## 8. 代码结构
 
@@ -229,13 +224,13 @@ ios              新增：SwiftUI App，用 XcodeGen 的 project.yml 生成 Xcod
 - **功能分期**：
   - 第一版：书架、播放、下载、进度和笔记同步；
   - 之后：睡眠定时、CarPlay、锁屏小组件、划词翻译（调用云端 `/translate`）、HappyPath 标词（云端和 happypath 在同一台机器上，直接转发）。
-- 开发：在 Mac mini 上用 Xcode 开发和真机调试；CI 构建、上传 TestFlight 用 `macos-arm64` runner。
+- 开发：在 Mac mini 上用 Xcode 开发和真机调试；CI 构建、上传 TestFlight 用 GitHub 的 macOS runner。
 
 ## 10. 分阶段
 
 | 阶段 | 内容 | 完成后能做什么 |
 |---|---|---|
-| **P0 基础设施** | 域名 auris.forgotway.com；数据库 auris；每晚备份到 oracle-network；为 forgotway 注册 Mac mini 上的 runner | — |
+| **P0 基础设施** | 域名 auris.forgotway.com；数据库 auris；每晚备份到 oracle-network | — |
 | **P1 云端和同步** | `crates/cloud` 和 `crates/proto`；桌面版推送书、同步进度和笔记；网页版在线播放（Edge 走云端）；设备 token；`cloud.yml` 自动部署 | 手机先用 Safari 在线听，进度和电脑同步 |
 | **P2 精品音频** | 已完成：桌面版把预生成队列里的书已生成的句子编码成 MP3 后上传（`crates/server/src/narration.rs`，每 5 分钟看一次），云端优先播放；磁盘低于 5G 拒收。`clips/premium` 随每晚的 `pg-backup` 同步到 oracle-network（要先做完第 12 节第 3 步）。还没做：章节包、远程预生成队列 | 各端都能听到 Lark 生成的精品朗读 |
 | **P3 iOS 第一版** | 书架、章节包播放、锁屏、离线下载、同步；TestFlight | iPhone 上离线连续听书 |
@@ -246,8 +241,7 @@ P1 完成后就已经能用了：iPhone 上的 Safari 用的是同一个网页�
 ## 11. 待定
 
 1. **Apple 开发者账号**：有没有付费账号（99 美元/年）？决定 iOS 走 TestFlight，还是只在 Mac mini 上用 Xcode 直接装到手机（免费账号 7 天要重新签名）。
-2. **runner**：在 Mac mini 上为 forgotway 再注册一个 runner，还是把 auris 搬进一个组织（比如和 specola 放在一起）？
-3. **论文（Zotero）的进度要不要也同步？** 第一版先不做。
+2. **论文（Zotero）的进度要不要也同步？** 第一版先不做。
 
 已按默认处理：域名用 `auris.forgotway.com`；云端书架按 4.4 节的规则。
 
@@ -272,7 +266,7 @@ P1 已知的不足：
 
 1. **两条 DNS 记录**（Cloudflare → forgotway.com → DNS，都开启代理/橙色云朵）：
    - `CNAME  auris      →  auris-d8k.pages.dev`
-   - `A      auris-api  →  217.142.244.164`
+   - `A      auris-api  →  oracle-test 的 IP`
 2. **API 的证书**：DNS 生效后，在 oracle-test 上执行：
    ```bash
    sudo certbot certonly --webroot -w /var/www/acme -d auris-api.forgotway.com
@@ -280,7 +274,9 @@ P1 已知的不足：
    sudo nginx -t && sudo systemctl reload nginx
    ```
 3. **备份写到 oracle-network**：在 oracle-network 的 `~/.ssh/authorized_keys` 里加一行（只允许往 `~/backups/oracle-test` 写）：
-   `command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ` 加上 oracle-test 上 `/root/.ssh/backup_ed25519.pub` 的内容。然后在 oracle-test 上执行 `sudo systemctl start pg-backup` 检查一次。
-4. **CI**（可选，不做就手动部署）：
-   - 在 Mac mini 上为 forgotway 注册 `linux-x64` runner；
-   - 在仓库 secret 里放 `ORACLE_TEST_DEPLOY_KEY`（对应的公钥加到 oracle-test 的 `authorized_keys`，前面写 `command="/usr/local/sbin/auris-deploy",restrict `）和 `CLOUDFLARE_API_TOKEN`（Pages: Edit）。
+   `command="/usr/bin/rrsync -wo /home/ubuntu/backups/oracle-test",restrict ` 加上 oracle-test 上 `/root/.ssh/backup_ed25519.pub` 的内容。然后在 oracle-test 上执行 `sudo systemctl start pg-backup` 检查一次。重新安装 `deploy/` 里的 `pg-backup` 和 `pg-backup.service` 之前，先建好 `/etc/pg-backup.env`，写一行 `BACKUP_TARGET=ubuntu@<oracle-network 的 IP>`。
+4. **CI**（不做就手动部署）：在 GitHub 仓库的 Settings → Secrets and variables → Actions 里放：
+   - `ORACLE_TEST_DEPLOY_KEY`：私钥，对应的公钥加到 oracle-test 的 `authorized_keys`，前面写 `command="/usr/local/sbin/auris-deploy",restrict `；
+   - `ORACLE_TEST_HOST`：oracle-test 的 IP；
+   - `ORACLE_TEST_KNOWN_HOSTS`：它的主机公钥，known_hosts 的格式；
+   - `CLOUDFLARE_API_TOKEN`：权限是 Cloudflare Pages: Edit。

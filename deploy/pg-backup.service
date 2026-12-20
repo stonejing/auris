@@ -4,4 +4,5 @@ After=postgresql.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=/etc/pg-backup.env
 ExecStart=/usr/local/sbin/pg-backup
