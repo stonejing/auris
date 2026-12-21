@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, asset, caps, serverDown, type Book, type Lang, type LibraryInfo } from "./api";
 import { ListeningCard } from "./ListeningCard";
 import { Icon } from "./icons";
@@ -124,11 +124,13 @@ export function Library({
   onOpenSettings,
   onOpenPapers,
   onOpenQueue,
+  onOpenVocab,
 }: {
   onOpen: (key: string) => void;
   onOpenSettings: () => void;
   onOpenPapers: () => void;
   onOpenQueue: () => void;
+  onOpenVocab: () => void;
 }) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const [libs, setLibs] = useState<LibraryInfo[]>([]);
@@ -136,6 +138,45 @@ export function Library({
   const [query, setQuery] = useState("");
   const [prefs, setPrefs] = useState(loadPrefs);
   const [drawer, setDrawer] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const reloadBooks = () => {
+    api.books().then(
+      (b) => {
+        setError(null);
+        setBooks(b);
+        if (caps.desktop) api.libraries().then((v) => setLibs(v.libraries), () => undefined);
+      },
+      (e: Error) => setError(e.message),
+    );
+  };
+
+  const handleUploadFiles = async (files: FileList | File[]) => {
+    const epubs = [...files].filter((f) => f.name.toLowerCase().endsWith(".epub"));
+    if (epubs.length === 0) {
+      setUploadMsg("请选择 .epub 格式的电子书");
+      window.setTimeout(() => setUploadMsg(null), 2500);
+      return;
+    }
+    setUploading(true);
+    let ok = 0;
+    let lastErr = "";
+    for (const f of epubs) {
+      try {
+        await api.uploadEpub(f);
+        ok++;
+      } catch (e) {
+        lastErr = (e as Error).message;
+      }
+    }
+    setUploading(false);
+    reloadBooks();
+    setUploadMsg(lastErr ? `已导入 ${ok} 本；部分失败：${lastErr}` : `已导入 ${ok} 本 EPUB`);
+    window.setTimeout(() => setUploadMsg(null), 3000);
+  };
 
   useEffect(() => {
     // The server may be restarting (a rebuild in development, a wake from sleep):
@@ -219,11 +260,40 @@ export function Library({
   }
   if (books.length === 0 && libs.every((l) => !l.ok)) {
     return (
-      <div className="center-note">
-        <p>{libs.length === 0 ? "还没有添加 Calibre 书库" : "书库文件夹都打不开（移动了，或所在的硬盘没有接上）"}</p>
-        <button className="btn" onClick={onOpenSettings}>
-          去设置里添加书库
-        </button>
+      <div
+        className="center-note"
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          if (e.dataTransfer.files.length) void handleUploadFiles(e.dataTransfer.files);
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".epub"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files?.length) void handleUploadFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <p>{libs.length === 0 ? "还没有添加书库，直接拖入 EPUB 即可开听" : "书库文件夹打不开（移动了，或所在的硬盘没有接上）"}</p>
+        <div className="inline">
+          <button className="btn" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
+            {uploading ? "导入中…" : "导入本地 EPUB"}
+          </button>
+          <button className="btn-text" onClick={onOpenSettings}>
+            配置 Calibre / 文件夹书库
+          </button>
+        </div>
+        {uploadMsg && <p className="muted small">{uploadMsg}</p>}
       </div>
     );
   }
@@ -231,7 +301,35 @@ export function Library({
   const title = shelfTitle(prefs.shelf, libs);
 
   return (
-    <div className={drawer ? "library-shell drawer-open" : "library-shell"}>
+    <div
+      className={drawer ? "library-shell drawer-open" : "library-shell"}
+      onDragOver={(e) => {
+        if (!caps.desktop) return;
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (!caps.desktop) return;
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer.files.length) void handleUploadFiles(e.dataTransfer.files);
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".epub"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) void handleUploadFiles(e.target.files);
+          e.target.value = "";
+        }}
+      />
+      {dragOver && <div className="drop-overlay">松开鼠标，立即导入 EPUB 到书架</div>}
       <Sidebar
         books={pool}
         libs={libs}
@@ -243,6 +341,7 @@ export function Library({
         onSettings={onOpenSettings}
         onPapers={onOpenPapers}
         onQueue={onOpenQueue}
+        onVocab={onOpenVocab}
       />
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
@@ -259,7 +358,13 @@ export function Library({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {caps.desktop && (
+            <button className="btn upload-btn" disabled={uploading} onClick={() => fileInputRef.current?.click()} title="无需 Calibre，直接导入 .epub 电子书">
+              {uploading ? "导入中…" : "+ 导入 EPUB"}
+            </button>
+          )}
         </header>
+        {uploadMsg && <div className="toast">{uploadMsg}</div>}
 
         {caps.desktop && !query && prefs.shelf === "shelf:all" && <ListeningCard />}
 
@@ -369,6 +474,7 @@ function Sidebar({
   onSettings,
   onPapers,
   onQueue,
+  onVocab,
 }: {
   books: Book[];
   libs: LibraryInfo[];
@@ -377,6 +483,7 @@ function Sidebar({
   onSettings: () => void;
   onPapers: () => void;
   onQueue: () => void;
+  onVocab: () => void;
 }) {
   const counts = useMemo(() => {
     const c = (pred: (b: Book) => boolean) => books.filter(pred).length;
@@ -410,7 +517,11 @@ function Sidebar({
         </div>
         {caps.desktop && (
           <div className="side-group">
-            <div className="side-head">阅读</div>
+            <div className="side-head">阅读与学习</div>
+            <button className="side-item" onClick={onVocab}>
+              <span className="side-label">生词本</span>
+              <Icon name="chevron" />
+            </button>
             <button className="side-item" onClick={onPapers}>
               <span className="side-label">论文（Zotero）</span>
               <Icon name="chevron" />

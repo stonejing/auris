@@ -155,9 +155,8 @@ impl Round<'_> {
                 }
             }
             if there.is_none_or(|e| !e.has_cover) {
-                let cover = self.s.library(&key.lib).ok().and_then(|l| l.cover_path(book));
-                if let Some(path) = cover {
-                    let bytes = tokio::fs::read(path).await?;
+                let cover = self.s.library(&key.lib).ok().and_then(|l| l.cover_bytes(book));
+                if let Some((bytes, _mime)) = cover {
                     self.send(self.http.put(self.url(&format!("/sync/books/{uid}/cover"))).body(bytes)).await?;
                 }
             }

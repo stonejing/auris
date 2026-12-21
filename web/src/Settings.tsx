@@ -67,7 +67,7 @@ export function SettingsPanel({
       )}
       {caps.desktop ? (
         <>
-          <p className="muted small">每句话按其语言自动选择声音。Edge 语音需要联网，能逐词高亮；「Lark ·」开头的声音由本机的 Lark 用显卡现场合成，Lark 要在运行，只高亮整句，MOSS-Nano 最快。</p>
+          <p className="muted small">每句话按其语言自动选择声音。Edge 语音免费联网并支持逐词高亮；「API ·」来自设置的开放语音 API（OpenAI 兼容）；「Lark ·」由本地显卡语音服务现场合成。</p>
           <label className="check">
             <input type="checkbox" checked={settings.settings.narrated} onChange={(e) => onChange({ narrated: e.target.checked })} />
             <span>优先播放精品朗读（Lark 预生成的音频）</span>

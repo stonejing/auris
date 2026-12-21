@@ -7,9 +7,13 @@ import { Login } from "./Login";
 import { MiniPlayer } from "./MiniPlayer";
 import { Papers } from "./Papers";
 import { Player } from "./Player";
+import { applyReaderPrefs } from "./prefs";
 import { Queue } from "./Queue";
 import { SettingsPage } from "./SettingsPage";
+import { Vocab } from "./Vocab";
 import "./styles.css";
+
+applyReaderPrefs();
 
 /** The PDF reader brings pdf.js along; loaded only when a paper is opened. */
 const PaperReader = lazy(() => import("./PaperReader").then((m) => ({ default: m.PaperReader })));
@@ -32,6 +36,10 @@ function isQueueRoute(): boolean {
   return window.location.hash.startsWith("#/queue");
 }
 
+function isVocabRoute(): boolean {
+  return window.location.hash.startsWith("#/vocab");
+}
+
 /** `#/papers` is the list of papers (`""`), `#/paper/<key>` one paper; null elsewhere. */
 function parsePaperRoute(): string | null {
   if (window.location.hash.startsWith("#/papers")) return "";
@@ -51,6 +59,7 @@ function App() {
   const [bookKey, setBookKey] = useState(parseRoute);
   const [onSettings, setOnSettings] = useState(isSettingsRoute);
   const [onQueue, setOnQueue] = useState(isQueueRoute);
+  const [onVocab, setOnVocab] = useState(isVocabRoute);
   const [paperRoute, setPaperRoute] = useState(parsePaperRoute);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -81,6 +90,7 @@ function App() {
       setBookKey(parseRoute());
       setOnSettings(isSettingsRoute());
       setOnQueue(isQueueRoute());
+      setOnVocab(isVocabRoute());
       setPaperRoute(parsePaperRoute());
     };
     window.addEventListener("hashchange", onHash);
@@ -211,15 +221,32 @@ function App() {
       <SettingsPage
         settings={settings}
         onSettingsChange={changeSettings}
+        onRefreshSettings={refreshSettings}
         onBack={goLibrary}
         onBeforePreview={() => sessionRef.current?.engine.pause()}
       />
     );
   } else if (onQueue && caps.desktop) {
     view = <Queue onOpen={goBook} onBack={goLibrary} />;
+  } else if (onVocab && caps.desktop) {
+    view = (
+      <Vocab
+        onBack={goLibrary}
+        onOpenBook={goBook}
+        onOpenSettings={() => (window.location.hash = "#/settings")}
+      />
+    );
   } else if (paperRoute !== null && !caps.desktop) {
     // Papers live in Zotero on the desktop.
-    view = <Library onOpen={goBook} onOpenSettings={() => (window.location.hash = "#/settings")} onOpenPapers={goLibrary} onOpenQueue={goLibrary} />;
+    view = (
+      <Library
+        onOpen={goBook}
+        onOpenSettings={() => (window.location.hash = "#/settings")}
+        onOpenPapers={goLibrary}
+        onOpenQueue={goLibrary}
+        onOpenVocab={goLibrary}
+      />
+    );
   } else if (paperRoute === "") {
     view = <Papers onOpen={(key) => (window.location.hash = `#/paper/${key}`)} onBack={goLibrary} />;
   } else if (paperRoute !== null) {
@@ -235,6 +262,7 @@ function App() {
         onOpenSettings={() => (window.location.hash = "#/settings")}
         onOpenPapers={() => (window.location.hash = "#/papers")}
         onOpenQueue={() => (window.location.hash = "#/queue")}
+        onOpenVocab={() => (window.location.hash = "#/vocab")}
       />
     );
   } else if (onPage && settings) {

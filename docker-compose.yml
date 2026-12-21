@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: auris
+      POSTGRES_USER: auris
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_please}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auris -d auris"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  auris-cloud:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${AURIS_PORT:-18097}:18097"
+    environment:
+      DATABASE_URL: postgres://auris:${POSTGRES_PASSWORD:-change_me_please}@db:5432/auris
+      AURIS_BIND: 0.0.0.0:18097
+      AURIS_MEDIA_DIR: /var/lib/auris/media
+      AURIS_WEB_DIR: /usr/share/auris/web
+      AURIS_WEB_ORIGINS: ${AURIS_WEB_ORIGINS:-http://localhost:18097}
+    volumes:
+      - media:/var/lib/auris/media
+
+volumes:
+  pgdata:
+  media:

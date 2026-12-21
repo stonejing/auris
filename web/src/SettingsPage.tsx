@@ -5,6 +5,7 @@ import {
   type CloudDevice,
   type CloudUser,
   type Me,
+  type PronunciationOverride,
   type SyncStatus,
   type ConfigPatch,
   type ConfigView,
@@ -16,7 +17,20 @@ import {
   type TestResult,
 } from "./api";
 import { marksEnabled, setMarksEnabled } from "./HappyPath";
-import { furiganaEnabled, setFuriganaEnabled } from "./prefs";
+import {
+  furiganaEnabled,
+  getFontSize,
+  getLineHeight,
+  getReaderFont,
+  getTheme,
+  setFontSize,
+  setFuriganaEnabled,
+  setLineHeight,
+  setReaderFont,
+  setTheme,
+  type ReaderFont,
+  type Theme,
+} from "./prefs";
 import { Icon } from "./icons";
 
 /** On Auris Cloud there is nothing of the desktop's to set up; there are accounts instead. */
@@ -31,13 +45,14 @@ const ADMIN_SECTIONS = [...CLOUD_SECTIONS, { id: "users", label: "用户管理" 
 
 const DESKTOP_SECTIONS = [
   { id: "voice", label: "朗读与声音" },
-  { id: "reading", label: "阅读" },
+  { id: "tts_api", label: "开放语音 API" },
+  { id: "reading", label: "阅读与外观" },
   { id: "cloud", label: "云同步" },
   { id: "library", label: "书库" },
   { id: "papers", label: "论文与笔记" },
-  { id: "translate", label: "翻译" },
+  { id: "translate", label: "AI 翻译" },
   { id: "happypath", label: "Happy Path" },
-  { id: "lark", label: "语音服务" },
+  { id: "lark", label: "本地精品语音" },
   { id: "network", label: "局域网访问" },
   { id: "storage", label: "存储与缓存" },
   { id: "about", label: "关于" },
@@ -55,11 +70,13 @@ function bytes(n: number): string {
 export function SettingsPage({
   settings,
   onSettingsChange,
+  onRefreshSettings,
   onBack,
   onBeforePreview,
 }: {
   settings: SettingsView | null;
   onSettingsChange: (patch: Partial<SettingsView["settings"]>) => void;
+  onRefreshSettings: () => void;
   onBack: () => void;
   /** Called before a voice preview plays, so it does not talk over the book. */
   onBeforePreview: () => void;
@@ -104,6 +121,7 @@ export function SettingsPage({
   const save = async (patch: ConfigPatch, done = "已保存"): Promise<boolean> => {
     try {
       setCfg(await api.saveConfig(patch));
+      onRefreshSettings();
       setToast(done);
       return true;
     } catch (e) {
@@ -146,15 +164,28 @@ export function SettingsPage({
           </Section>
         )}
 
-        <Section id="voice" title="朗读与声音" desc="每句话按它的语言选声音。改动立即生效，并同步到你的其他设备。">
+        <Section id="voice" title="朗读与声音" desc="每句话按它的语言选声音。支持内置 Edge 语音、任意 OpenAI 兼容 TTS API，以及本地显卡语音服务。">
           {settings ? (
-            <VoiceSettings settings={settings} onChange={onSettingsChange} onBeforePreview={onBeforePreview} onError={setToast} />
+            <>
+              <VoiceSettings settings={settings} onChange={onSettingsChange} onBeforePreview={onBeforePreview} onError={setToast} />
+              {caps.desktop && <OverridesSettings onToast={setToast} />}
+            </>
           ) : (
             <p className="muted small">加载中…</p>
           )}
         </Section>
 
-        <Section id="reading" title="阅读" desc="只影响这台设备上的显示。">
+        {cfg && (
+          <Section
+            id="tts_api"
+            title="开放语音 API（OpenAI 兼容）"
+            desc="接入任意兼容 OpenAI /v1/audio/speech 的云端或自托管 TTS 服务（如 OpenAI、硅基流动、Fish Audio、Kokoro-FastAPI、GPT-SoVITS 等）。保存后立即生效，可在上方「朗读与声音」中选用。"
+          >
+            <OpenAiTtsSettings cfg={cfg} save={save} />
+          </Section>
+        )}
+
+        <Section id="reading" title="阅读与外观" desc="主题、字体与排版偏好仅保存在当前设备，立即生效。">
           <ReadingSettings />
         </Section>
 
@@ -179,7 +210,7 @@ export function SettingsPage({
             >
               <CloudSync onToast={setToast} />
             </Section>
-            <Section id="library" title="书库" desc="可以添加多个 Calibre 书库，书库里的书会合在一起显示。Auris 只读取书库，从不修改它。改动立即生效。">
+            <Section id="library" title="书库" desc="支持 Calibre 书库（含 metadata.db）或任意包含 EPUB 文件的本地文件夹，也可在书架页直接拖入 EPUB。Auris 只读不改你的文件。">
               <LibrarySettings
                 cfg={cfg}
                 onToast={setToast}
@@ -193,20 +224,20 @@ export function SettingsPage({
             >
               <PaperSettings cfg={cfg} save={save} />
             </Section>
-            <Section id="translate" title="翻译" desc="划词翻译用 Gemini。结果缓存在本地，同一段只请求一次。保存后立即生效。">
+            <Section id="translate" title="AI 翻译" desc="支持 Gemini 或任意 OpenAI 兼容接口（DeepSeek / OpenAI / Ollama 等）进行语境划词翻译。结果缓存在本地，同一段只请求一次。保存后立即生效。">
               <TranslateSettings cfg={cfg} save={save} />
             </Section>
             <Section
               id="happypath"
-              title="Happy Path 生词本"
-              desc="英文书里点一个词，连同它所在的那一句交给 Happy Path：当场看释义，词进入复习队列。只发送这个词和这一句。保存后立即生效。"
+              title="Happy Path 生词本联动"
+              desc="连接 Happy Path 后，读英文/日文书时自动标出未掌握的词，点词即看释义并进入间隔重复复习队列；也可一键标记「我认识」。未连接时仍可使用 Auris 内置生词本与 Anki 导出。"
             >
               <HappyPathSettings cfg={cfg} save={save} />
             </Section>
             <Section
               id="lark"
-              title="语音服务（Lark）"
-              desc="精品朗读由本机的 Lark 语音服务（CosyVoice、Qwen3-TTS 等模型）在后台为整本书预先生成；Lark 的模型和声音也能在朗读设置里选作边听边生成的声音。Edge 语音由 Auris 直接联网合成，不需要 Lark。重启后生效。"
+              title="本地精品语音（Lark）"
+              desc="可选连接本地显卡语音服务 Lark（支持 CosyVoice、Qwen3-TTS、MOSS-Nano 等克隆音色）在后台为整本书预生成真人感有声书。不需要时可直接使用 Edge 或上方开放语音 API。"
             >
               <NarratorSettings cfg={cfg} save={save} />
             </Section>
@@ -523,7 +554,7 @@ function Row({ label, hint, children }: { label: string; hint?: ReactNode; child
 
 type Save = (patch: ConfigPatch, done?: string) => Promise<boolean>;
 
-function TestButton({ what }: { what: "gemini" | "lark" | "happypath" }) {
+function TestButton({ what }: { what: "gemini" | "openai_translate" | "tts_api" | "lark" | "happypath" }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
   const run = async () => {
@@ -627,18 +658,272 @@ function VoiceSettings({
   );
 }
 
+const TTS_PRESETS = [
+  { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini-tts", voices: "alloy, nova, shimmer, echo, onyx, fable" },
+  { label: "硅基流动", url: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/CosyVoice2-0.5B", voices: "FunAudioLLM/CosyVoice2-0.5B:alex, FunAudioLLM/CosyVoice2-0.5B:anna, FunAudioLLM/CosyVoice2-0.5B:claire" },
+  { label: "Kokoro 本地", url: "http://127.0.0.1:8880/v1", model: "kokoro", voices: "af_bella, af_heart, am_adam, zf_xiaoxiao, zm_yunjian" },
+  { label: "Fish Audio", url: "https://api.fish.audio/v1", model: "speech-1.6", voices: "default" },
+];
+
+function OpenAiTtsSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
+  const [url, setUrl] = useState(cfg.tts_api_url);
+  const [key, setKey] = useState("");
+  const [model, setModel] = useState(cfg.tts_api_model);
+  const [voices, setVoices] = useState(cfg.tts_api_voices);
+  const [instructions, setInstructions] = useState(cfg.tts_api_instructions);
+
+  const configured = cfg.tts_api_url.trim() !== "";
+  const dirty =
+    url !== cfg.tts_api_url ||
+    key.trim() !== "" ||
+    model !== cfg.tts_api_model ||
+    voices !== cfg.tts_api_voices ||
+    instructions !== cfg.tts_api_instructions;
+
+  const submit = async () => {
+    const patch: ConfigPatch = {
+      tts_api_url: url,
+      tts_api_model: model,
+      tts_api_voices: voices,
+      tts_api_instructions: instructions,
+    };
+    if (key.trim()) patch.tts_api_key = key;
+    if (await save(patch, "TTS API 已保存，可在上方声音列表中选用")) setKey("");
+  };
+
+  return (
+    <>
+      <Row label="状态">
+        <Status ok={configured} text={configured ? `已启用 · ${cfg.tts_api_model}` : "未配置"} />
+      </Row>
+      <Row label="快捷预设" hint="一键填入常用服务的标准地址与示例音色">
+        <div className="preset-row">
+          {TTS_PRESETS.map((p) => (
+            <button
+              key={p.label}
+              className="btn-chip"
+              onClick={() => {
+                setUrl(p.url);
+                setModel(p.model);
+                setVoices(p.voices);
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+      </Row>
+      <Row label="API 地址" hint="Base URL（自动拼接 /audio/speech），或完整端点地址">
+        <input
+          className="text"
+          value={url}
+          placeholder="https://api.openai.com/v1"
+          onChange={(e) => setUrl(e.target.value)}
+          spellCheck={false}
+        />
+      </Row>
+      <Row label="API Key" hint="本地服务（如 Kokoro-FastAPI）无需鉴权时可留空">
+        <SecretInput value={key} onChange={setKey} configured={cfg.tts_api_key.configured} hint={cfg.tts_api_key.hint} />
+      </Row>
+      <Row label="模型" hint="例如 tts-1、gpt-4o-mini-tts、kokoro、FunAudioLLM/CosyVoice2-0.5B">
+        <input className="text" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
+      </Row>
+      <Row label="音色列表" hint="逗号分隔；保存后会出现在「朗读与声音」的下拉菜单中">
+        <input className="text" value={voices} onChange={(e) => setVoices(e.target.value)} spellCheck={false} />
+      </Row>
+      <Row label="朗读指令（可选）" hint="仅 gpt-4o-mini-tts 等支持 instructions 参数的模型生效">
+        <input
+          className="text"
+          value={instructions}
+          placeholder="例如：Speak calmly like an audiobook narrator"
+          onChange={(e) => setInstructions(e.target.value)}
+        />
+      </Row>
+      <div className="set-actions">
+        {configured && (
+          <button
+            className="btn-text danger"
+            onClick={() => {
+              setUrl("");
+              setKey("");
+              void save({ tts_api_url: "" }, "已移除开放语音 API");
+            }}
+          >
+            移除
+          </button>
+        )}
+        <TestButton what="tts_api" />
+        <button className="btn" disabled={!dirty || !url.trim()} onClick={() => void submit()}>
+          保存
+        </button>
+      </div>
+    </>
+  );
+}
+
+function OverridesSettings({ onToast }: { onToast: (m: string) => void }) {
+  const [rules, setRules] = useState<PronunciationOverride[]>([]);
+  const [pattern, setPattern] = useState("");
+  const [replacement, setReplacement] = useState("");
+
+  useEffect(() => {
+    api.overrides().then(setRules, () => undefined);
+  }, []);
+
+  const add = async () => {
+    if (!pattern.trim() || !replacement.trim()) return;
+    try {
+      const created = await api.addOverride(pattern.trim(), replacement.trim());
+      setRules((cur) => [created, ...cur.filter((x) => x.id !== created.id)]);
+      setPattern("");
+      setReplacement("");
+      onToast("读音规则已添加");
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+
+  const remove = async (id: number) => {
+    try {
+      await api.deleteOverride(id);
+      setRules((cur) => cur.filter((x) => x.id !== id));
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+
+  return (
+    <Row label="多音字 / 人名读音纠正" hint="朗读前自动替换发音，适合修正多音字、外文译名与专有名词">
+      <div className="override-box">
+        <div className="inline">
+          <input
+            className="text"
+            placeholder="原文（如：行长）"
+            value={pattern}
+            onChange={(e) => setPattern(e.target.value)}
+          />
+          <span className="muted">→</span>
+          <input
+            className="text"
+            placeholder="替换为（如：航长）"
+            value={replacement}
+            onChange={(e) => setReplacement(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void add()}
+          />
+          <button className="btn" disabled={!pattern.trim() || !replacement.trim()} onClick={() => void add()}>
+            添加
+          </button>
+        </div>
+        {rules.length > 0 && (
+          <ul className="override-list">
+            {rules.map((r) => (
+              <li key={r.id}>
+                <span>
+                  <strong>{r.pattern}</strong> → {r.replacement}
+                </span>
+                <button className="btn-text danger small" onClick={() => void remove(r.id)}>
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Row>
+  );
+}
+
+const THEMES: { value: Theme; label: string }[] = [
+  { value: "auto", label: "跟随系统" },
+  { value: "light", label: "暖纸浅色" },
+  { value: "sepia", label: "羊皮纸" },
+  { value: "dark", label: "深色护眼" },
+];
+
 function ReadingSettings() {
+  const [theme, setThemeState] = useState<Theme>(getTheme);
+  const [fontSize, setFontSizeState] = useState<number>(getFontSize);
+  const [lineHeight, setLineHeightState] = useState<number>(getLineHeight);
+  const [font, setFontState] = useState<ReaderFont>(getReaderFont);
   const [furigana, setFurigana] = useState(furiganaEnabled);
   return (
-    <Row label="日语汉字注音" hint="在日语汉字上方显示假名读音。书里自带读音的用书里的，其余由词典自动标注，人名和生僻词偶尔会错">
-      <Toggle
-        checked={furigana}
-        onChange={(v) => {
-          setFuriganaEnabled(v);
-          setFurigana(v);
-        }}
-      />
-    </Row>
+    <>
+      <Row label="界面主题" hint="选择舒适的阅读配色">
+        <div className="preset-row">
+          {THEMES.map((t) => (
+            <button
+              key={t.value}
+              className={theme === t.value ? "btn-chip on" : "btn-chip"}
+              onClick={() => {
+                setTheme(t.value);
+                setThemeState(t.value);
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </Row>
+      <Row label="正文字体">
+        <div className="preset-row">
+          <button
+            className={font === "serif" ? "btn-chip on" : "btn-chip"}
+            onClick={() => {
+              setReaderFont("serif");
+              setFontState("serif");
+            }}
+          >
+            衬线体（书卷感）
+          </button>
+          <button
+            className={font === "sans" ? "btn-chip on" : "btn-chip"}
+            onClick={() => {
+              setReaderFont("sans");
+              setFontState("sans");
+            }}
+          >
+            无衬线（现代清晰）
+          </button>
+        </div>
+      </Row>
+      <Row label="阅读字号" hint={`${fontSize}px`}>
+        <input
+          type="range"
+          min={15}
+          max={26}
+          step={1}
+          value={fontSize}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            setFontSize(v);
+            setFontSizeState(v);
+          }}
+        />
+      </Row>
+      <Row label="行距" hint={`${lineHeight.toFixed(2)}`}>
+        <input
+          type="range"
+          min={1.55}
+          max={2.25}
+          step={0.05}
+          value={lineHeight}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            setLineHeight(v);
+            setLineHeightState(v);
+          }}
+        />
+      </Row>
+      <Row label="日语汉字注音" hint="在日语汉字上方显示假名读音。书里自带读音的用书里的，其余由词典自动标注，人名和生僻词偶尔会错">
+        <Toggle
+          checked={furigana}
+          onChange={(v) => {
+            setFuriganaEnabled(v);
+            setFurigana(v);
+          }}
+        />
+      </Row>
+    </>
   );
 }
 
@@ -705,12 +990,12 @@ function LibrarySettings({
           <span className="muted small">在下面填写书库文件夹</span>
         </Row>
       )}
-      <Row label="添加书库" hint="Calibre 书库文件夹，也就是放 metadata.db 的那个">
+      <Row label="添加书库" hint="Calibre 书库文件夹（含 metadata.db）或任意存放 .epub 的本地文件夹">
         <div className="inline">
           <input
             className="text"
             value={newPath}
-            placeholder="例如 D:\Books\English"
+            placeholder="例如 D:\Books\EPUB 或 D:\Calibre Library"
             onChange={(e) => setNewPath(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && newPath.trim() && void add()}
             spellCheck={false}
@@ -760,9 +1045,9 @@ function LibraryRow({
   };
 
   const status = lib.ok ? (
-    <Status ok text={`${lib.books} 本书，其中 ${lib.importable} 本可以听`} />
+    <Status ok text={`${lib.kind === "folder" ? "EPUB 文件夹 · " : "Calibre · "}${lib.books} 本书，其中 ${lib.importable} 本可以听`} />
   ) : (
-    <Status ok={false} text="找不到 metadata.db" />
+    <Status ok={false} text="文件夹打不开" />
   );
 
   if (editing) {
@@ -817,38 +1102,119 @@ function SecretInput({ value, onChange, configured, hint }: { value: string; onC
 }
 
 function TranslateSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
+  const [provider, setProvider] = useState<"gemini" | "openai">(cfg.translate_provider);
   const [key, setKey] = useState("");
   const [model, setModel] = useState(cfg.gemini_model);
-  const dirty = key.trim() !== "" || (cfg.gemini.configured && model !== cfg.gemini_model);
+  const [oaUrl, setOaUrl] = useState(cfg.openai_translate_url);
+  const [oaKey, setOaKey] = useState("");
+  const [oaModel, setOaModel] = useState(cfg.openai_translate_model);
 
-  const submit = async () => {
-    const patch: ConfigPatch = { gemini_model: model };
+  const geminiDirty = key.trim() !== "" || (cfg.gemini.configured && model !== cfg.gemini_model) || provider !== cfg.translate_provider;
+  const oaDirty =
+    oaUrl !== cfg.openai_translate_url ||
+    oaKey.trim() !== "" ||
+    oaModel !== cfg.openai_translate_model ||
+    provider !== cfg.translate_provider;
+
+  const submitGemini = async () => {
+    const patch: ConfigPatch = { translate_provider: "gemini", gemini_model: model };
     if (key.trim()) patch.gemini_key = key;
     if (await save(patch)) setKey("");
   };
 
+  const submitOpenAi = async () => {
+    const patch: ConfigPatch = {
+      translate_provider: "openai",
+      openai_translate_url: oaUrl,
+      openai_translate_model: oaModel,
+    };
+    if (oaKey.trim()) patch.openai_translate_key = oaKey;
+    if (await save(patch)) setOaKey("");
+  };
+
   return (
     <>
-      <Row label="状态">
-        <Status ok={cfg.gemini.configured} text={cfg.gemini.configured ? `已启用 · ${cfg.gemini_model}` : "未启用"} />
-      </Row>
-      <Row label="Gemini API Key" hint="保存在本机 config.json，不会进入代码仓库">
-        <SecretInput value={key} onChange={setKey} configured={cfg.gemini.configured} hint={cfg.gemini.hint} />
-      </Row>
-      <Row label="模型">
-        <input className="text" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
-      </Row>
-      <div className="set-actions">
-        {cfg.gemini.configured && (
-          <button className="btn-text danger" onClick={() => void save({ gemini_key: "" }, "已关闭翻译")}>
-            移除
+      <Row label="翻译引擎">
+        <div className="preset-row">
+          <button className={provider === "gemini" ? "btn-chip on" : "btn-chip"} onClick={() => setProvider("gemini")}>
+            Google Gemini
           </button>
-        )}
-        <TestButton what="gemini" />
-        <button className="btn" disabled={!dirty} onClick={() => void submit()}>
-          保存
-        </button>
-      </div>
+          <button className={provider === "openai" ? "btn-chip on" : "btn-chip"} onClick={() => setProvider("openai")}>
+            OpenAI 兼容（DeepSeek / Ollama 等）
+          </button>
+        </div>
+      </Row>
+      {provider === "gemini" ? (
+        <>
+          <Row label="状态">
+            <Status ok={cfg.gemini.configured} text={cfg.gemini.configured ? `已启用 · ${cfg.gemini_model}` : "未启用"} />
+          </Row>
+          <Row label="Gemini API Key" hint="保存在本机 config.json，不会进入代码仓库">
+            <SecretInput value={key} onChange={setKey} configured={cfg.gemini.configured} hint={cfg.gemini.hint} />
+          </Row>
+          <Row label="模型">
+            <input className="text" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
+          </Row>
+          <div className="set-actions">
+            {cfg.gemini.configured && (
+              <button className="btn-text danger" onClick={() => void save({ gemini_key: "" }, "已关闭 Gemini 翻译")}>
+                移除
+              </button>
+            )}
+            <TestButton what="gemini" />
+            <button className="btn" disabled={!geminiDirty} onClick={() => void submitGemini()}>
+              保存
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <Row label="状态">
+            <Status
+              ok={cfg.openai_translate_url.trim() !== ""}
+              text={cfg.openai_translate_url.trim() !== "" ? `已启用 · ${cfg.openai_translate_model}` : "未启用"}
+            />
+          </Row>
+          <Row label="API 地址" hint="例如 https://api.deepseek.com/v1、https://api.openai.com/v1、http://127.0.0.1:11434/v1">
+            <input
+              className="text"
+              value={oaUrl}
+              placeholder="https://api.deepseek.com/v1"
+              onChange={(e) => setOaUrl(e.target.value)}
+              spellCheck={false}
+            />
+          </Row>
+          <Row label="API Key" hint="本地 Ollama 等服务可留空">
+            <SecretInput
+              value={oaKey}
+              onChange={setOaKey}
+              configured={cfg.openai_translate_key.configured}
+              hint={cfg.openai_translate_key.hint}
+            />
+          </Row>
+          <Row label="模型" hint="例如 deepseek-chat、gpt-4o-mini、qwen2.5:7b">
+            <input className="text" value={oaModel} onChange={(e) => setOaModel(e.target.value)} spellCheck={false} />
+          </Row>
+          <div className="set-actions">
+            {cfg.openai_translate_url.trim() !== "" && (
+              <button
+                className="btn-text danger"
+                onClick={() => {
+                  setOaUrl("");
+                  setOaKey("");
+                  void save({ openai_translate_url: "" }, "已移除 OpenAI 兼容翻译");
+                }}
+              >
+                移除
+              </button>
+            )}
+            <TestButton what="openai_translate" />
+            <button className="btn" disabled={!oaDirty || !oaUrl.trim()} onClick={() => void submitOpenAi()}>
+              保存
+            </button>
+          </div>
+        </>
+      )}
     </>
   );
 }
@@ -870,11 +1236,11 @@ function HappyPathSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
       <Row label="状态" hint={cfg.happypath_pending > 0 ? `${cfg.happypath_pending} 个词还没送达，连上后自动补发` : undefined}>
         <Status ok={cfg.happypath.configured} text={cfg.happypath.configured ? "已连接" : "未连接"} />
       </Row>
-      <Row label="地址" hint="Happy Path 的 API 地址（含 /api/v1）。它在 Mac 上，这台电脑需要加入同一个 Tailscale 网络。">
+      <Row label="地址" hint="Happy Path 服务的 API 地址（含 /api/v1）">
         <input
           className="text"
           value={url}
-          placeholder="https://retroword.forgotway.com/api/v1"
+          placeholder="https://your-happypath-host/api/v1"
           onChange={(e) => setUrl(e.target.value)}
           spellCheck={false}
         />
@@ -955,7 +1321,7 @@ function NarratorSettings({ cfg, save }: { cfg: ConfigView; save: Save }) {
 
   return (
     <>
-      <Row label="服务地址" hint={<>默认 http://127.0.0.1:9233；没启动时运行 D:\Code\project\lark\start.ps1</>}>
+      <Row label="服务地址" hint="本地或局域网 Lark 语音服务地址，默认 http://127.0.0.1:9233">
         <input className="text" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} />
       </Row>
       <Row

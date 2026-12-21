@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::happypath::HappyPathConfig;
-use crate::translate::GeminiConfig;
-use crate::tts::LarkConfig;
+use crate::translate::{GeminiConfig, OpenAiTranslateConfig};
+use crate::tts::{LarkConfig, OpenAiTtsConfig};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -19,8 +19,14 @@ pub struct Config {
     pub bind: IpAddr,
     pub port: u16,
     pub gemini: Option<GeminiConfig>,
+    /// OpenAI-compatible Chat API for in-context translation (OpenAI, DeepSeek, Ollama, etc.).
+    pub openai_translate: Option<OpenAiTranslateConfig>,
+    /// Preferred translation provider: `"gemini"` or `"openai"`.
+    pub translate_provider: Option<String>,
     /// Lark, the local speech service that speaks every voice.
     pub lark: LarkConfig,
+    /// OpenAI-compatible TTS API (OpenAI, SiliconFlow, Kokoro-FastAPI, Fish Audio, etc.).
+    pub openai_tts: Option<OpenAiTtsConfig>,
     /// Happy Path, where looked-up words go for review.
     pub happypath: Option<HappyPathConfig>,
     /// Zotero's data directory (holding `zotero.sqlite`), where papers come from.
@@ -95,8 +101,11 @@ struct FileConfig {
     /// The single library of older versions; read, never written.
     library: Option<PathBuf>,
     gemini: Option<GeminiConfig>,
+    openai_translate: Option<OpenAiTranslateConfig>,
+    translate_provider: Option<String>,
     #[serde(default, alias = "cosyvoice")]
     lark: LarkConfig,
+    openai_tts: Option<OpenAiTtsConfig>,
     bind: Option<IpAddr>,
     port: Option<u16>,
     happypath: Option<HappyPathConfig>,
@@ -182,15 +191,33 @@ impl Config {
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let port = std::env::var("AURIS_PORT").ok().and_then(|s| s.parse().ok()).or(file.port).unwrap_or(DEFAULT_PORT);
         let gemini = GeminiConfig::from_env().or(file.gemini);
+        let openai_translate = OpenAiTranslateConfig::from_env().or(file.openai_translate);
+        let translate_provider = file.translate_provider.filter(|s| s == "gemini" || s == "openai");
         let mut lark = file.lark;
         if let Ok(url) = std::env::var("AURIS_LARK_URL") {
             lark.url = url;
         }
+        let openai_tts = OpenAiTtsConfig::from_env().or(file.openai_tts).filter(|c| !c.url.trim().is_empty());
         let happypath = HappyPathConfig::from_env().or(file.happypath);
         let zotero = file.zotero.or_else(crate::zotero::default_dir);
         let obsidian = file.obsidian.filter(|p| !p.as_os_str().is_empty());
         let cloud = file.cloud.filter(|c| !c.url.is_empty() && !c.token.is_empty());
-        Ok(Self { libraries, data_dir, cache_dir, bind, port, gemini, lark, happypath, zotero, obsidian, cloud })
+        Ok(Self {
+            libraries,
+            data_dir,
+            cache_dir,
+            bind,
+            port,
+            gemini,
+            openai_translate,
+            translate_provider,
+            lark,
+            openai_tts,
+            happypath,
+            zotero,
+            obsidian,
+            cloud,
+        })
     }
 }
 

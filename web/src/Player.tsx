@@ -668,18 +668,25 @@ export function Player({
           ) : notes.length === 0 ? (
             <p className="muted small side-empty">点击句子或选中文字，选“记笔记”。</p>
           ) : (
-            notes.map((n) => (
-              <div key={n.id} className="note-item">
-                <button className="note-quote" onClick={() => goToNote(n)} title="跳到原文">
-                  {n.quote}
-                </button>
-                {n.note && <div className="note-text">{n.note}</div>}
-                <div className="note-meta muted small">
-                  <span>{engine.chapterInfo(engine.chapterIndexOf(n.seq))?.title}</span>
-                  <button onClick={() => setEditing({ seq: n.seq, quote: n.quote, note: n })}>编辑</button>
-                </div>
+            <>
+              <div className="notes-bar">
+                <a className="btn-text small" href={api.exportBookNotesUrl(book.key)} download={`${book.title}-notes.md`}>
+                  导出 Markdown 笔记
+                </a>
               </div>
-            ))
+              {notes.map((n) => (
+                <div key={n.id} className="note-item">
+                  <button className="note-quote" onClick={() => goToNote(n)} title="跳到原文">
+                    {n.quote}
+                  </button>
+                  {n.note && <div className="note-text">{n.note}</div>}
+                  <div className="note-meta muted small">
+                    <span>{engine.chapterInfo(engine.chapterIndexOf(n.seq))?.title}</span>
+                    <button onClick={() => setEditing({ seq: n.seq, quote: n.quote, note: n })}>编辑</button>
+                  </div>
+                </div>
+              ))}
+            </>
           )}
         </div>
       </aside>
@@ -765,6 +772,7 @@ export function Player({
           noted={notesBySeq.get(popup.seq)}
           canTranslate={settings.translate}
           lookupWord={hpEnabled ? popup.word : undefined}
+          saveVocabWord={!hpEnabled ? popup.word : undefined}
           knownWord={hpEnabled && popup.word && marks.has(normalize(popup.word)) ? popup.word : undefined}
           onKnown={() => {
             const p = popup;
@@ -776,6 +784,20 @@ export function Player({
             setLookingUp(popup);
             setPopup(null);
             window.getSelection()?.removeAllRanges();
+          }}
+          onSaveVocab={() => {
+            const p = popup;
+            setPopup(null);
+            window.getSelection()?.removeAllRanges();
+            const el = readerRef.current?.querySelector<HTMLElement>(`[data-seq="${p.seq}"]`);
+            const lang = el?.dataset.lang ?? "en";
+            const context = plainText(el);
+            void api
+              .addVocab({ term: p.word!, language: lang, context, book: book.key, book_title: book.title, seq: p.seq })
+              .then(
+                () => setToast(`已将「${p.word}」加入生词本`),
+                (e: Error) => setToast(e.message),
+              );
           }}
           onTranslate={() => translate(popup)}
           onPlay={() => playFrom(popup.seq)}
@@ -812,6 +834,25 @@ export function Player({
           t={translating}
           onClose={() => setTranslating(null)}
           onCopy={(text) => void copy(text)}
+          onSaveVocab={(w) => {
+            const el = readerRef.current?.querySelector<HTMLElement>(`[data-seq="${translating.popup.seq}"]`);
+            const context = plainText(el);
+            void api
+              .addVocab({
+                term: w.term,
+                reading: w.reading,
+                meaning: w.meaning,
+                language: translating.result?.source ?? el?.dataset.lang ?? "en",
+                context,
+                book: book.key,
+                book_title: book.title,
+                seq: translating.popup.seq,
+              })
+              .then(
+                () => setToast(`已收藏「${w.term}」到生词本`),
+                (e: Error) => setToast(e.message),
+              );
+          }}
           onSaveNote={(draft) => {
             setEditing({ seq: translating.popup.seq, quote: translating.popup.text, draft });
             setTranslating(null);
@@ -1005,9 +1046,11 @@ function ActionMenu({
   noted,
   canTranslate,
   lookupWord,
+  saveVocabWord,
   knownWord,
   onKnown,
   onLookup,
+  onSaveVocab,
   onTranslate,
   onPlay,
   onCopy,
@@ -1019,10 +1062,13 @@ function ActionMenu({
   canTranslate: boolean;
   /** Set when there is a word to look up and Happy Path is connected. */
   lookupWord?: string;
+  /** Set when Happy Path is not connected, offering the built-in vocabulary book. */
+  saveVocabWord?: string;
   /** Set when that word is underlined as not learned yet. */
   knownWord?: string;
   onKnown: () => void;
   onLookup: () => void;
+  onSaveVocab: () => void;
   onTranslate: () => void;
   onPlay: () => void;
   onCopy: () => void;
@@ -1053,6 +1099,11 @@ function ActionMenu({
       {lookupWord && (
         <button role="menuitem" onClick={onLookup}>
           <Icon name="book" /> 查词「{lookupWord}」
+        </button>
+      )}
+      {saveVocabWord && (
+        <button role="menuitem" onClick={onSaveVocab}>
+          <Icon name="book" /> 加入生词本「{saveVocabWord}」
         </button>
       )}
       {knownWord && (
@@ -1135,11 +1186,13 @@ export function TranslationCard({
   onClose,
   onCopy,
   onSaveNote,
+  onSaveVocab,
 }: {
   t: { popup: { text: string; x: number; top: number; bottom: number }; result: Translation | null; error: string | null };
   onClose: () => void;
   onCopy: (text: string) => void;
   onSaveNote: (draft: string) => void;
+  onSaveVocab?: (word: { term: string; reading: string; meaning: string }) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
@@ -1190,8 +1243,15 @@ export function TranslationCard({
             <ul className="tr-words">
               {result.words.map((w, i) => (
                 <li key={i}>
-                  <span className="tr-term">{w.term}</span>
-                  {w.reading && <span className="muted"> {w.reading}</span>}
+                  <div className="tr-word-head">
+                    <span className="tr-term">{w.term}</span>
+                    {w.reading && <span className="muted"> {w.reading}</span>}
+                    {onSaveVocab && (
+                      <button className="btn-text small" onClick={() => onSaveVocab(w)}>
+                        + 生词本
+                      </button>
+                    )}
+                  </div>
                   <div className="small">{w.meaning}</div>
                 </li>
               ))}
@@ -1199,7 +1259,7 @@ export function TranslationCard({
           )}
           {result.notes && <p className="tr-notes small">{result.notes}</p>}
           <div className="tr-actions">
-            <span className="muted small grow">Gemini{result.cached ? " · 缓存" : ""}</span>
+            <span className="muted small grow">AI 翻译{result.cached ? " · 缓存" : ""}</span>
             <button className="btn-text" onClick={() => onCopy(result.translation)}>
               复制译文
             </button>

@@ -10,11 +10,12 @@ use auris_core::calibre::{Book, BookKey, Library};
 use auris_core::clean::Lang;
 use auris_core::config::{Config, LibraryConfig};
 use auris_core::epub::BlockKind;
-use auris_core::store::{ChapterInfo, Note, Progress, Settings, Store};
-use auris_core::translate::{self, Gemini, Translation};
+use auris_core::store::{ChapterInfo, Note, Progress, PronunciationOverride, Settings, Store, VocabEntry};
+use auris_core::translate::{self, Gemini, OpenAiTranslator, Translation, Translator};
 use auris_core::tts::{Tts, Voice};
 use auris_core::import;
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -38,7 +39,7 @@ pub struct AppState {
     store: Mutex<Store>,
     tts: Tts,
     /// Replaced when translation settings are saved, so they apply without a restart.
-    gemini: std::sync::RwLock<Option<Arc<Gemini>>>,
+    translator: std::sync::RwLock<Option<Arc<Translator>>>,
     import_lock: tokio::sync::Mutex<()>,
     books: Mutex<Option<(Instant, Arc<Vec<Book>>)>>,
     narrator: Mutex<pregen::NarratorStatus>,
@@ -67,10 +68,11 @@ type S = State<Arc<AppState>>;
 
 impl AppState {
     pub fn new(cfg: Config) -> anyhow::Result<Arc<Self>> {
-        let libs = std::sync::RwLock::new(Arc::new(open_libraries(&cfg.libraries)));
+        let libs = std::sync::RwLock::new(Arc::new(open_libraries(&cfg.libraries, &cfg.data_dir)));
         let store = Store::open(&cfg.data_dir.join("auris.db"))?;
         let tts = Tts::new(cfg.cache_dir.join("audio"), cfg.lark.clone())?;
-        let gemini = std::sync::RwLock::new(cfg.gemini.clone().map(|g| Arc::new(Gemini::new(g))));
+        tts.set_openai(cfg.openai_tts.clone());
+        let translator = std::sync::RwLock::new(translator_from(&cfg));
         let happypath = cfg.happypath.clone().map(|c| Arc::new(auris_core::happypath::HappyPath::new(c)));
         let zotero = cfg.zotero.clone().map(|dir| Arc::new(auris_core::zotero::Zotero::new(dir, &cfg.cache_dir)));
         let obsidian = std::sync::RwLock::new(cfg.obsidian.clone());
@@ -84,7 +86,7 @@ impl AppState {
             libs,
             store: Mutex::new(store),
             tts,
-            gemini,
+            translator,
             import_lock: tokio::sync::Mutex::new(()),
             books: Mutex::new(None),
             narrator: Mutex::default(),
@@ -108,7 +110,7 @@ impl AppState {
 
     /// Reopens the libraries after they were edited.
     fn set_libraries(&self, cfgs: &[LibraryConfig]) {
-        *self.libs.write().unwrap() = Arc::new(open_libraries(cfgs));
+        *self.libs.write().unwrap() = Arc::new(open_libraries(cfgs, &self.cfg.data_dir));
         *self.books.lock().unwrap() = None;
     }
 
@@ -175,12 +177,41 @@ impl AppState {
             Lang::Ja => &settings.voice_ja,
         };
         // Older versions also had Windows (`win:`) and Azure (`azure:`) voices; those are gone.
-        chosen.clone().filter(|v| v.starts_with("edge:") || v.starts_with("lark:")).unwrap_or_else(|| self.tts.default_voice(lang))
+        chosen
+            .clone()
+            .filter(|v| v.starts_with("edge:") || v.starts_with("lark:") || v.starts_with("openai:"))
+            .unwrap_or_else(|| self.tts.default_voice(lang))
     }
 }
 
-fn open_libraries(cfgs: &[LibraryConfig]) -> Vec<Library> {
-    cfgs.iter()
+pub(crate) fn translator_from(cfg: &Config) -> Option<Arc<Translator>> {
+    match cfg.translate_provider.as_deref() {
+        Some("openai") => cfg
+            .openai_translate
+            .clone()
+            .map(|c| Arc::new(Translator::OpenAi(OpenAiTranslator::new(c))))
+            .or_else(|| cfg.gemini.clone().map(|g| Arc::new(Translator::Gemini(Gemini::new(g))))),
+        Some("gemini") => cfg
+            .gemini
+            .clone()
+            .map(|g| Arc::new(Translator::Gemini(Gemini::new(g))))
+            .or_else(|| cfg.openai_translate.clone().map(|c| Arc::new(Translator::OpenAi(OpenAiTranslator::new(c))))),
+        _ => cfg
+            .gemini
+            .clone()
+            .map(|g| Arc::new(Translator::Gemini(Gemini::new(g))))
+            .or_else(|| cfg.openai_translate.clone().map(|c| Arc::new(Translator::OpenAi(OpenAiTranslator::new(c))))),
+    }
+}
+
+/// The managed local folder where directly uploaded/dropped EPUBs are stored.
+pub(crate) fn local_books_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("books")
+}
+
+fn open_libraries(cfgs: &[LibraryConfig], data_dir: &std::path::Path) -> Vec<Library> {
+    let mut out: Vec<Library> = cfgs
+        .iter()
         .filter_map(|c| match Library::open(&c.id, &c.path) {
             Ok(lib) => Some(lib),
             Err(e) => {
@@ -188,12 +219,27 @@ fn open_libraries(cfgs: &[LibraryConfig]) -> Vec<Library> {
                 None
             }
         })
-        .collect()
+        .collect();
+    let local_dir = local_books_dir(data_dir);
+    let same_dir = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let has_local = out.iter().any(|l| l.id() == "local" || same_dir(l.root(), &local_dir));
+    if !has_local && local_dir.is_dir() {
+        if let Ok(lib) = Library::open("local", &local_dir) {
+            if lib.books().is_ok_and(|b| !b.is_empty()) {
+                out.push(lib);
+            }
+        }
+    }
+    out
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/books", get(list_books))
+        .route("/books/upload", post(upload_epub).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/books/{lib}/{id}", get(book_detail))
         .route("/books/{lib}/{id}/cover", get(cover))
         .route("/books/{lib}/{id}/image", get(image))
@@ -206,6 +252,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/listening", get(listening))
         .route("/listening/goal", put(put_listening_goal))
         .route("/books/{lib}/{id}/notes", get(list_notes).post(add_note))
+        .route("/books/{lib}/{id}/notes/export", get(export_book_notes))
+        .route("/vocab", get(list_vocab).post(add_vocab))
+        .route("/vocab/export", get(export_vocab))
+        .route("/vocab/{id}", delete(delete_vocab))
+        .route("/overrides", get(list_overrides).post(add_override))
+        .route("/overrides/{id}", delete(delete_override))
         .route("/books/{lib}/{id}/pregen", get(get_pregen).put(put_pregen).delete(delete_pregen))
         .route("/pregen", get(pregen_queue))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
@@ -351,9 +403,12 @@ async fn book_detail(State(s): S, Path(p): KeyPath) -> ApiResult<BookDetail> {
 async fn cover(State(s): S, Path(p): KeyPath) -> Result<Response, ApiError> {
     let key = key(p);
     let book = s.book(&key)?;
-    let path = s.library(&key.lib)?.cover_path(&book).ok_or_else(|| ApiError::not_found("no cover"))?;
-    let bytes = tokio::fs::read(path).await?;
-    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=3600")], bytes).into_response())
+    let lib = s.library(&key.lib)?;
+    let (bytes, mime) = tokio::task::spawn_blocking(move || lib.cover_bytes(&book))
+        .await
+        .context("read cover")?
+        .ok_or_else(|| ApiError::not_found("no cover"))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "max-age=3600")], bytes).into_response())
 }
 
 #[derive(Deserialize)]
@@ -476,26 +531,27 @@ struct ClipView {
 }
 
 async fn tts_clip(State(s): S, Path((lib, id, seq)): Path<(String, i64, i64)>) -> ApiResult<ClipView> {
-    let (seg, lang, settings) = {
+    let (seg, lang, settings, spoken) = {
         let store = s.store.lock().unwrap();
         let book = BookKey::new(lib, id);
         let seg = store.segment(&book, seq)?.ok_or_else(|| ApiError::not_found("sentence not found"))?;
         // A kanji-heavy line of a Japanese book (清浄な蒲団。) is tagged Chinese; it is read in Japanese.
         let lang = if seg.lang == Lang::Zh && japanese_chapter(&store.chapter(&book, seg.chapter)?) { Lang::Ja } else { seg.lang };
-        (seg, lang, store.settings()?)
+        let spoken = store.apply_overrides(&seg.tts)?;
+        (seg, lang, store.settings()?, spoken)
     };
-    if seg.tts.is_empty() {
+    if spoken.trim().is_empty() {
         return Err(ApiError::unprocessable("nothing to speak"));
     }
     let url = |c: &auris_core::tts::Clip| format!("/api/audio/{}.{}", c.key, c.ext);
     if settings.narrated {
         let narrator = s.tts.narrator();
-        if let Some(clip) = s.tts.cached(&seg.tts, &narrator) {
+        if let Some(clip) = s.tts.cached(&spoken, &narrator) {
             return Ok(Json(ClipView { seq, url: url(&clip), voice: narrator, narrated: true, words: Vec::new() }));
         }
     }
     let voice = s.voice_for(lang, &settings);
-    let clip = s.tts.clip(&seg.tts, &voice).await?;
+    let clip = s.tts.clip(&spoken, &voice).await?;
     let words = s.tts.words(&clip).map(|w| auris_core::tts::align_words(&seg.raw, &w)).unwrap_or_default();
     Ok(Json(ClipView { seq, url: url(&clip), voice, narrated: false, words }))
 }
@@ -739,7 +795,7 @@ struct SettingsView {
 async fn get_settings(State(s): S) -> ApiResult<SettingsView> {
     let settings = s.store.lock().unwrap().settings()?;
     let defaults = [Lang::Zh, Lang::En, Lang::Ja].into_iter().map(|l| (l, s.tts.default_voice(l))).collect();
-    Ok(Json(SettingsView { settings, voices: s.tts.voices().await, defaults, translate: s.gemini.read().unwrap().is_some() }))
+    Ok(Json(SettingsView { settings, voices: s.tts.voices().await, defaults, translate: s.translator.read().unwrap().is_some() }))
 }
 
 async fn put_settings(State(s): S, Json(settings): Json<Settings>) -> Result<StatusCode, ApiError> {
@@ -823,7 +879,12 @@ struct TranslateView {
 const TRANSLATE_MAX_CHARS: usize = 2000;
 
 async fn translate_text(State(s): S, Json(body): Json<TranslateBody>) -> ApiResult<TranslateView> {
-    let gemini = s.gemini.read().unwrap().clone().ok_or_else(|| ApiError::unprocessable("未配置翻译引擎（在设置里填写 Gemini API Key）"))?;
+    let translator = s
+        .translator
+        .read()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| ApiError::unprocessable("未配置翻译引擎（在设置里填写 Gemini 或 OpenAI 兼容 API）"))?;
     let text = body.text.trim();
     if text.is_empty() {
         return Err(ApiError::unprocessable("没有要翻译的文字"));
@@ -834,17 +895,261 @@ async fn translate_text(State(s): S, Json(body): Json<TranslateBody>) -> ApiResu
     let context: String = body.context.chars().take(TRANSLATE_MAX_CHARS).collect();
     let source = auris_core::clean::detect_lang(text).unwrap_or(Lang::Zh);
     let target = translate::target_for(source);
-    let key = translate::cache_key(gemini.model(), text, &context, target);
+    let key = translate::cache_key(translator.model(), text, &context, target);
 
     if let Some(json) = s.store.lock().unwrap().translation(&key)? {
         if let Ok(result) = serde_json::from_str::<Translation>(&json) {
             return Ok(Json(TranslateView { result, source, target, cached: true }));
         }
     }
-    let result = gemini.translate(text, &context, source, target).await.map_err(|e| {
+    let result = translator.translate(text, &context, source, target).await.map_err(|e| {
         tracing::warn!("translate failed: {e:#}");
         ApiError(StatusCode::BAD_GATEWAY, format!("翻译失败：{e:#}"))
     })?;
     s.store.lock().unwrap().save_translation(&key, body.book.as_ref(), body.seq, text, &serde_json::to_string(&result)?)?;
     Ok(Json(TranslateView { result, source, target, cached: false }))
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    #[serde(default)]
+    name: String,
+}
+
+/// Uploads an EPUB file directly into `%APPDATA%/auris/books/` (no Calibre required).
+async fn upload_epub(State(s): S, Query(q): Query<UploadQuery>, bytes: Bytes) -> ApiResult<BookView> {
+    if bytes.is_empty() {
+        return Err(ApiError::unprocessable("文件内容为空"));
+    }
+    let raw_name = q.name.trim();
+    let stem = std::path::Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book")
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
+        .collect::<String>();
+    let stem = stem.trim().trim_matches('.');
+    let stem = if stem.is_empty() { "book" } else { stem };
+
+    let books_dir = local_books_dir(&s.cfg.data_dir);
+    tokio::fs::create_dir_all(&books_dir).await?;
+
+    let tmp_path = books_dir.join(format!(".upload-{}.epub.tmp", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    tokio::fs::write(&tmp_path, &bytes).await?;
+
+    let check_path = tmp_path.clone();
+    let meta = tokio::task::spawn_blocking(move || auris_core::epub::read_metadata(&check_path)).await?;
+    if let Err(e) = meta {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(ApiError::unprocessable(format!("不是有效的 EPUB 文件：{e:#}")));
+    }
+
+    let mut dest = books_dir.join(format!("{stem}.epub"));
+    if dest.exists() {
+        for n in 2..1000 {
+            let candidate = books_dir.join(format!("{stem}-{n}.epub"));
+            if !candidate.exists() {
+                dest = candidate;
+                break;
+            }
+        }
+    }
+    tokio::fs::rename(&tmp_path, &dest).await?;
+
+    let file_name = dest.file_name().unwrap().to_string_lossy().into_owned();
+    let cfgs = Config::from_env()?.libraries;
+    s.set_libraries(&cfgs);
+    let books = s.books()?;
+    let book = books
+        .iter()
+        .find(|b| b.lib == "local" && b.path == file_name)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("uploaded book not found"))?;
+    Ok(Json(BookView::new(book, None)))
+}
+
+async fn export_book_notes(State(s): S, Path(p): KeyPath) -> Result<Response, ApiError> {
+    let key = key(p);
+    let book = s.book(&key)?;
+    let notes = s.store.lock().unwrap().notes(&key)?;
+    let mut md = String::new();
+    md.push_str("---\n");
+    md.push_str(&format!("title: \"{}\"\n", book.title.replace('"', "\\\"")));
+    if !book.authors.is_empty() {
+        md.push_str(&format!("author: \"{}\"\n", book.authors.join(", ").replace('"', "\\\"")));
+    }
+    md.push_str("source: Auris\n---\n\n");
+    md.push_str(&format!("# {}\n\n", book.title));
+    if !book.authors.is_empty() {
+        md.push_str(&format!("*{}*\n\n", book.authors.join(" · ")));
+    }
+    for n in notes {
+        md.push_str(&format!("> {}\n\n", n.quote.replace('\n', "\n> ")));
+        if !n.note.trim().is_empty() {
+            md.push_str(&format!("{}\n\n", n.note.trim()));
+        }
+        md.push_str(&format!("*— {}*\n\n---\n\n", n.created_at.chars().take(10).collect::<String>()));
+    }
+    Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())
+}
+
+async fn list_vocab(State(s): S) -> ApiResult<Vec<VocabEntry>> {
+    Ok(Json(s.store.lock().unwrap().list_vocab()?))
+}
+
+#[derive(Deserialize)]
+struct NewVocab {
+    term: String,
+    #[serde(default)]
+    lemma: String,
+    #[serde(default = "default_en")]
+    language: String,
+    #[serde(default)]
+    reading: String,
+    #[serde(default)]
+    meaning: String,
+    #[serde(default)]
+    context: String,
+    book: Option<BookKey>,
+    #[serde(default)]
+    book_title: String,
+    #[serde(default)]
+    seq: i64,
+}
+
+fn default_en() -> String {
+    "en".into()
+}
+
+async fn add_vocab(State(s): S, Json(b): Json<NewVocab>) -> ApiResult<VocabEntry> {
+    let term = b.term.trim();
+    if term.is_empty() {
+        return Err(ApiError::unprocessable("词条不能为空"));
+    }
+    let book_title = if !b.book_title.trim().is_empty() {
+        b.book_title.trim().to_string()
+    } else if let Some(ref bk) = b.book {
+        s.book(bk).map(|bk| bk.title).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let entry = s.store.lock().unwrap().upsert_vocab(
+        term,
+        b.lemma.trim(),
+        b.language.trim(),
+        b.reading.trim(),
+        b.meaning.trim(),
+        b.context.trim(),
+        b.book.as_ref(),
+        &book_title,
+        b.seq,
+    )?;
+    Ok(Json(entry))
+}
+
+async fn delete_vocab(State(s): S, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
+    if s.store.lock().unwrap().delete_vocab(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("vocab entry not found"))
+    }
+}
+
+#[derive(Deserialize)]
+struct VocabExportQuery {
+    #[serde(default = "default_anki")]
+    format: String,
+}
+
+fn default_anki() -> String {
+    "anki".into()
+}
+
+/// Exports the local vocabulary book as Anki-ready TSV, CSV, or Markdown.
+async fn export_vocab(State(s): S, Query(q): Query<VocabExportQuery>) -> Result<Response, ApiError> {
+    let entries = s.store.lock().unwrap().list_vocab()?;
+    let clean_tsv = |v: &str| v.replace('\t', " ").replace('\r', "").replace('\n', "<br>");
+    let clean_csv = |v: &str| format!("\"{}\"", v.replace('"', "\"\""));
+    match q.format.as_str() {
+        "md" | "markdown" => {
+            let mut out = String::from("# Auris 生词本\n\n| 单词 | 音标/读音 | 释义 | 原句 | 来源 |\n|---|---|---|---|---|\n");
+            for e in entries {
+                let esc = |v: &str| v.replace('|', "\\|").replace('\n', " ");
+                out.push_str(&format!(
+                    "| **{}** | {} | {} | {} | {} |\n",
+                    esc(&e.term),
+                    esc(&e.reading),
+                    esc(&e.meaning),
+                    esc(&e.context),
+                    esc(&e.book_title)
+                ));
+            }
+            Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], out).into_response())
+        }
+        "csv" => {
+            let mut out = String::from("term,lemma,language,reading,meaning,context,book_title\n");
+            for e in entries {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{}\n",
+                    clean_csv(&e.term),
+                    clean_csv(&e.lemma),
+                    clean_csv(&e.language),
+                    clean_csv(&e.reading),
+                    clean_csv(&e.meaning),
+                    clean_csv(&e.context),
+                    clean_csv(&e.book_title)
+                ));
+            }
+            Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], out).into_response())
+        }
+        _ => {
+            // Anki tab-separated format: Front (Word + Reading), Back (Meaning + Context + Source)
+            let mut out = String::from("#separator:tab\n#html:true\n#columns:Front\tBack\tTags\n");
+            for e in entries {
+                let front = if e.reading.is_empty() {
+                    clean_tsv(&e.term)
+                } else {
+                    format!("{} <small>{}</small>", clean_tsv(&e.term), clean_tsv(&e.reading))
+                };
+                let mut back = clean_tsv(&e.meaning);
+                if !e.context.is_empty() {
+                    back.push_str(&format!("<br><br><i>{}</i>", clean_tsv(&e.context)));
+                }
+                if !e.book_title.is_empty() {
+                    back.push_str(&format!("<br><small>— {}</small>", clean_tsv(&e.book_title)));
+                }
+                let tag = format!("auris {}", e.language);
+                out.push_str(&format!("{front}\t{back}\t{tag}\n"));
+            }
+            Ok(([(header::CONTENT_TYPE, "text/tab-separated-values; charset=utf-8")], out).into_response())
+        }
+    }
+}
+
+async fn list_overrides(State(s): S) -> ApiResult<Vec<PronunciationOverride>> {
+    Ok(Json(s.store.lock().unwrap().list_overrides()?))
+}
+
+#[derive(Deserialize)]
+struct NewOverride {
+    pattern: String,
+    replacement: String,
+}
+
+async fn add_override(State(s): S, Json(b): Json<NewOverride>) -> ApiResult<PronunciationOverride> {
+    let pattern = b.pattern.trim();
+    let replacement = b.replacement.trim();
+    if pattern.is_empty() || replacement.is_empty() {
+        return Err(ApiError::unprocessable("原文和读音替换都不能为空"));
+    }
+    Ok(Json(s.store.lock().unwrap().upsert_override(pattern, replacement)?))
+}
+
+async fn delete_override(State(s): S, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
+    if s.store.lock().unwrap().delete_override(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("override not found"))
+    }
 }

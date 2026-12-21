@@ -1,0 +1,21 @@
+name: Feature Request
+description: Suggest an improvement, new TTS/LLM provider, or workflow integration
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the reading, listening, or language-learning workflow you want to improve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work from a user's perspective?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or related tools (e.g. Happy Path, Anki, Calibre, Obsidian).

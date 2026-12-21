@@ -1,84 +1,261 @@
-# Auris
+<p align="center">
+  <img src="site/public/favicon.svg" alt="Auris Logo" width="76" height="76" />
+</p>
 
-个人听书系统：读取 Calibre 书库，把 EPUB 清洗成适合朗读的句子，用 TTS 逐句朗读，并高亮当前句。设计见 [docs/design.md](docs/design.md)。
+<h1 align="center">Auris</h1>
 
-- 官网：https://auris.forgotway.com
-- 下载：到 [Releases](https://github.com/stonejing/auris/releases/latest) 下载 `Auris_<版本>_x64-setup.exe`，双击安装。旁边的 `.sha256` 是校验和。
+<p align="center">
+  <strong>Turn your own e-book library into a studio-grade audiobook &amp; language-learning reader.</strong><br/>
+  Clean EPUB text-to-speech with word-level highlighting, open TTS APIs, vocabulary memory loop, and cross-device sync.
+</p>
 
-## 语音
+<p align="center">
+  <a href="https://github.com/stonejing/auris/releases/latest"><img src="https://img.shields.io/github/v/release/stonejing/auris?style=flat-square&color=b4532a" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License" /></a>
+  <img src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20%2B%20React%20%2B%20SwiftUI-2b2520?style=flat-square" alt="Tech Stack" />
+  <a href="https://auris.forgotway.com"><img src="https://img.shields.io/badge/website-auris.forgotway.com-8a7d6f?style=flat-square" alt="Website" /></a>
+</p>
 
-- 快速语音：边听边生成。默认是 Edge 在线音色，Auris 直接连 Edge 的朗读服务（要联网，不需要 Lark），带逐词时间戳用来高亮；也可以选「Lark · 模型 · 声音」，由 Lark 在显卡上现场合成（只高亮整句，MOSS-Nano 最快，CosyVoice 一般跟不上实时）；
-- 精品朗读：克隆音色，由本机共享的语音服务 [Lark](../lark)（`D:\Code\project\lark`，默认地址 `http://127.0.0.1:9233`）在显卡上合成（`POST /tts`），在后台为整本书预先生成。模型可以在设置页选 Lark 里的任意一个（CosyVoice、Qwen3-TTS、MOSS-Nano，`GET /engines`），不选就跟随 Lark 的默认模型；换模型后会重新生成。声音名是 Lark `voices\` 文件夹里的名字（`GET /voices`）。登录 Auris Cloud 后，预生成队列里的书已经生成的句子会转成 MP3 在后台上传，网页版和 iOS 也能听到；其他 Lark 语音只留在本机。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-Lark 的安装、模型下载和开机自启见它自己的 README；平时它由任务计划程序里的 `Lark` 任务在后台运行，没在跑时手动运行 `D:\Code\project\lark\start.ps1`。Lark 没启动时 Edge 语音照常可用，只是精品朗读的后台预生成会暂停，等它启动后自动继续。设置页「语音服务」里可以改地址、精品朗读的模型、声音和语气，并测试连接。
+<p align="center">
+  <img src="docs/assets/library.png" alt="Auris Library View" width="920" />
+</p>
 
-## 运行
+---
+
+## Why Auris?
+
+Most e-book readers treat text-to-speech as an afterthought—reading page numbers, `[1]` footnote markers, URLs, and broken PDF line wraps straight into your ears. Meanwhile, audiobook apps lock you out of highlighting, looking up foreign words, or exporting your notes.
+
+**Auris** is built from the ground up in Rust to bridge **deep reading**, **natural listening**, and **active language acquisition**:
+
+- **Zero Lock-in & Zero Setup Friction**: Drag and drop any `.epub` file directly, point to any local EPUB folder, or connect your existing **Calibre** libraries (strictly read-only—Auris never modifies your `metadata.db`).
+- **Broadcast-Clean Text Pipeline**: Strips headers, footers, footnote numbers, decorative dividers, and boilerplate; normalizes numbers, abbreviations, and line breaks across **Chinese, English, and Japanese** before a single word hits TTS.
+- **Open & Flexible TTS Engine**: Start listening in seconds with free built-in **Edge Neural voices** (with word-level highlighting), plug in **any OpenAI-compatible TTS API** (OpenAI, SiliconFlow, Kokoro-FastAPI, Fish Audio, GPT-SoVITS, etc.), or run whole-book GPU voice cloning via **Lark**.
+- **Built for Language Learners**: Deep two-way workflow with **Happy Path** spaced repetition (auto-underlining unlearned words per chapter, one-click lookup & "I know this"), plus a **built-in Vocabulary Book with 1-click Anki (`.tsv`) / CSV / Markdown export** so everyone gets a complete memory loop out of the box.
+- **Knowledge & Academic Workflow**: Read Zotero PDF papers with automatic Obsidian Markdown note sync, export EPUB highlights to Markdown, and customize reading themes, fonts, and pronunciation overrides.
+
+---
+
+## Feature Tour
+
+### 1. Listen & Read in Sync — With Notes Export
+Sentence- and word-level highlighting follows the voice smoothly. Click any sentence to jump playback, set a sleep timer (15 / 30 / 60 min or end-of-chapter), take contextual highlights & notes, and export them to Obsidian-ready Markdown in one click.
+
+<p align="center">
+  <img src="docs/assets/player-en.png" alt="Auris Reader with Notes and Highlighting" width="880" />
+</p>
+
+### 2. Immersive Multilingual Reading (CN / EN / JP) & Custom Themes
+Switch effortlessly between **Warm Paper**, **Sepia**, **Dark**, and **System** themes with adjustable typography. Japanese books automatically receive dictionary-powered **Furigana** ruby annotations over kanji (preserving author-provided readings whenever present).
+
+<p align="center">
+  <img src="docs/assets/player-ja-dark.png" alt="Auris Dark Mode with Japanese Furigana" width="880" />
+</p>
+
+### 3. Vocabulary Memory Loop: Happy Path + Built-in Vocab Book & Anki Export
+Reading foreign books shouldn't break your flow—or let new words vanish tomorrow:
+- **Deep Integration with Happy Path**: Connect your Happy Path instance to underline unlearned words across entire chapters, tap any English or Japanese word to see its definition and auto-queue it for spaced repetition, mark words as *"I know this"* (with inflection/lemma normalization & undo), and review chapter lookups offline-safe.
+- **Standalone Built-in Vocab Book**: Don't use Happy Path yet? Save words with IPA/kana readings, definitions, and the exact book sentence directly into Auris, then export to **Anki (`.tsv`)**, **CSV**, or **Markdown** anytime.
+
+<p align="center">
+  <img src="docs/assets/vocab.png" alt="Auris Built-in Vocabulary Book with Anki Export" width="880" />
+</p>
+
+### 4. Bring Your Own TTS API & Pronunciation Dictionary
+Never get stuck with one voice provider. Configure any OpenAI-compatible `/v1/audio/speech` service right from Settings with one-click presets, and fix mispronounced polyphonic characters or character names with custom pronunciation overrides.
+
+<p align="center">
+  <img src="docs/assets/settings-tts.png" alt="Auris Open TTS API and Pronunciation Overrides" width="880" />
+</p>
+
+### 5. Continue Anywhere: Desktop, Web, LAN & Native iOS
+Start a book on your PC, keep listening on your phone over LAN or self-hosted **Auris Cloud**, with lock-screen & headphone controls on the native SwiftUI iOS app and automatic progress/notes sync.
+
+<p align="center">
+  <img src="docs/assets/mobile-library.webp" alt="Mobile Library" width="230" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/mobile-player.webp" alt="Mobile Player" width="230" />
+</p>
+
+---
+
+## 1-Minute Quick Start
+
+### Option A: Desktop App (Windows)
+1. Download `Auris_<version>_x64-setup.exe` from [GitHub Releases](https://github.com/stonejing/auris/releases/latest) and run the installer.
+2. **Drag & drop any `.epub` file** onto the window (or click **`+ 导入 EPUB`**), or add an existing Calibre / EPUB folder in **Settings → Library**.
+3. Open a book and press **`Space`** — free Edge Neural voices work immediately with zero configuration!
+
+### Option B: Run from Source (Windows / macOS / Linux)
+Requires [Rust](https://rustup.rs/) (stable) and [Node.js](https://nodejs.org/) 20+.
 
 ```bash
-cd web && npm install && npm run build   # 构建界面（改了前端才需要）
-cargo run -p auris-desktop               # 桌面应用（内置服务 + 窗口）
-cargo run -p auris-server                # 或者只跑服务，浏览器打开 http://127.0.0.1:7341
+# 1. Build the React frontend
+cd web && npm install && npm run build && cd ..
+
+# 2. Launch the Tauri desktop app (embedded server + native window)
+cargo run -p auris-desktop
+
+# Or run headless server only, then open http://127.0.0.1:7341 in any browser
+cargo run -p auris-server
 ```
 
-开发：运行 `.\dev.ps1`（或双击 `dev.cmd`）。它用 cargo watch 跑 `auris-server`（改了 `crates/` 自动重新编译、重启），同时跑 Vite（前端热更新），并打开 http://localhost:5341；Ctrl+C 一起退出。缺 cargo-watch 或前端依赖时会先装好。桌面版 Auris 和它用同一个端口和数据库，要先退出。
+---
 
-想在桌面窗口里开发就用 `.\dev.ps1 -Desktop`：同样的后端和 Vite，但打开的是 Auris 桌面窗口（通过 `AURIS_DEV_URL` 指向 Vite），前端改动在窗口里即时生效，后端改动自动重启；关掉窗口即全部退出。只有改 `src-tauri/` 本身才需要重新运行。
+## Open TTS & AI Translation Providers
 
-也可以手动分两步：先跑 `cargo run -p auris-server`，再在 `web/` 里 `npm run dev`（`/api` 代理到 7341）。
+All providers can be configured directly in the **Settings UI** (with live connection testing & voice preview) or via `%APPDATA%/auris/config.json` (Linux: `~/.config/auris/config.json`, macOS: `~/Library/Application Support/auris/config.json`).
 
-## 发版
+### Supported TTS Providers
 
-代码在 GitHub 上（[stonejing/auris](https://github.com/stonejing/auris)），构建和发布也只在那里跑；git.forgotway.com 上的是镜像，不构建。
+| Provider | Highlights | Example Base URL | Example Model |
+|---|---|---|---|
+| **Edge TTS** *(built-in)* | Free, word-level highlighting, CN/EN/JP auto-switch | Built-in | Neural Voices |
+| **OpenAI TTS** | Natural multilingual voices + delivery instructions | `https://api.openai.com/v1` | `gpt-4o-mini-tts` / `tts-1` |
+| **SiliconFlow** | Fast cloud CosyVoice2 / Fish Speech | `https://api.siliconflow.cn/v1` | `FunAudioLLM/CosyVoice2-0.5B` |
+| **Kokoro-FastAPI** | 100% local, fast CPU/GPU, zero API cost | `http://127.0.0.1:8880/v1` | `kokoro` |
+| **Fish Audio / GPT-SoVITS** | OpenAI-compatible voice cloning bridges | Custom endpoint | Custom model |
+| **Lark** *(optional)* | Background whole-book GPU narration (CosyVoice / Qwen3-TTS / MOSS-Nano) | `http://127.0.0.1:9233` | Local GPU |
 
-`.github/workflows/build.yml`：推 master 和 PR 就跑测试、构建前端（`web/dist` 会嵌进 release 版的 auris-server），再用 `npx @tauri-apps/cli@2.12.4 build` 打 NSIS 安装包，留在那次运行的 Artifacts 里；推 `v*` 标签再把安装包和它的 `.sha256` 发到 GitHub Releases（没有就新建，标签带 `-` 算预发布；重跑会替换同名文件）。标签和三处版本号必须一致，否则直接失败。官网的下载按钮自动指向最新的发布，发版不用改官网。
-
-1. 改版本号：`src-tauri/tauri.conf.json`、`Cargo.toml`（workspace）、`web/package.json`，提交
-2. `git tag v<版本>`，再 `git push github master v<版本>`
-
-`.github/workflows/cloud.yml`：master 上云端、网页或官网有改动时，部署 Auris Cloud 到 oracle-test，把官网和网页版发布到 Cloudflare Pages。要用到的 Secrets 见 [docs/sync-design.md](docs/sync-design.md) 第 12 节；没设置时只构建和测试，并给出警告。
-
-## 配置
-
-这些都可以在应用里的「设置」页（侧边栏底部）修改和测试连接；它们保存在 `%APPDATA%\auris\config.json`（不在仓库里，不会被提交）：
+### Example `config.json`
 
 ```json
 {
-  "gemini": { "key": "<Gemini API key>", "model": "gemini-3.1-flash-lite" },
-  "lark": { "url": "http://127.0.0.1:9233", "voice": "default", "engine": "", "style": "请用平稳、自然、娓娓道来的有声书朗读语气来念" },
-  "library": "D:\\path\\to\\Calibre 书库"
+  "libraries": [
+    { "id": "books", "name": "My EPUBs", "path": "/path/to/epub-or-calibre-folder" }
+  ],
+  "openai_tts": {
+    "url": "https://api.openai.com/v1",
+    "key": "sk-...",
+    "model": "gpt-4o-mini-tts",
+    "voices": ["alloy", "nova", "shimmer"],
+    "instructions": "Speak calmly and warmly like an audiobook narrator"
+  },
+  "translate_provider": "openai",
+  "openai_translate": {
+    "url": "https://api.deepseek.com/v1",
+    "key": "sk-...",
+    "model": "deepseek-chat"
+  },
+  "happypath": {
+    "url": "https://your-happypath-host/api/v1",
+    "key": "hp_..."
+  }
 }
 ```
 
-所有字段都可省略。`gemini` 用于划词翻译（结果缓存在数据库里，同一段只调用一次）；`lark` 是语音服务的地址和精品朗读的声音、模型（`engine`，空为 Lark 默认）、语气（旧版本写的 `cosyvoice` 也认）。环境变量优先于文件：
+> **Note**: Google Gemini (`"gemini": { "key": "...", "model": "gemini-3.1-flash-lite" }`) and local Ollama (`"url": "http://127.0.0.1:11434/v1"`, empty key) are also natively supported for in-context translation!
 
-| 变量 | 默认 |
+<details>
+<summary><strong>Environment Variables Reference</strong></summary>
+
+| Variable | Description |
 |---|---|
-| `AURIS_LIBRARY` | Calibre 当前使用的书库（读 `%APPDATA%\calibre\global.py.json`） |
-| `AURIS_GEMINI_KEY` / `AURIS_GEMINI_MODEL` | 不设置则没有翻译 |
-| `AURIS_LARK_URL` | `http://127.0.0.1:9233` |
-| `AURIS_BIND` / `AURIS_PORT` | `127.0.0.1` / `7341`；设为 `0.0.0.0` 可让手机在局域网访问 |
+| `AURIS_LIBRARY` | Override library path (Calibre library or plain EPUB folder) |
+| `AURIS_BIND` / `AURIS_PORT` | Listen address & port (default `127.0.0.1` / `7341`; set `0.0.0.0` for LAN access) |
+| `AURIS_TTS_URL` / `AURIS_TTS_KEY` / `AURIS_TTS_MODEL` / `AURIS_TTS_VOICES` | OpenAI-compatible TTS API settings |
+| `AURIS_LLM_URL` / `AURIS_LLM_KEY` / `AURIS_LLM_MODEL` | OpenAI-compatible Chat LLM for translation |
+| `AURIS_GEMINI_KEY` / `AURIS_GEMINI_MODEL` | Google Gemini API for translation |
+| `AURIS_HAPPYPATH_URL` / `AURIS_HAPPYPATH_KEY` | Happy Path spaced-repetition integration |
+| `AURIS_LARK_URL` | Local Lark GPU voice service URL (default `http://127.0.0.1:9233`) |
+| `AURIS_DATA_DIR` / `AURIS_CACHE_DIR` | Custom database/config and audio cache directories |
 
-数据位置：`%APPDATA%\auris\auris.db`（导入的文本、进度、设置），`%LOCALAPPDATA%\auris\`（音频缓存、转换后的 EPUB）。Calibre 的 `metadata.db` 只读打开，从不写入。
+</details>
 
-## 结构
+---
 
-- `crates/core`：Calibre 读取、EPUB 解析、文本清洗、Edge TTS 客户端、调用 Lark 的精品朗读客户端和音频缓存、SQLite 存储
-- `crates/server`：axum HTTP API（`/api/...`）+ 内嵌的 Web 界面；`sync.rs` 和 Auris Cloud 同步，`narration.rs` 把精品朗读传上去
-- `crates/cloud`：Auris Cloud，部署在 oracle-test 上的同步服务和网页版（PostgreSQL），设计和上线步骤见 [docs/sync-design.md](docs/sync-design.md)
-- `crates/proto`：桌面版、云端和其他客户端之间的同步协议类型
-- `ios`：iOS App（SwiftUI），听云端书架上的书，锁屏连续朗读，进度同步；构建见 [ios/README.md](ios/README.md)
-- `src-tauri`：桌面外壳
-- `web`：React 播放器
+## How Auris Compares
 
-## 测试
+Choosing the right open-source tool saves time. Here is an honest look at where Auris shines—and when another project might fit better:
+
+| Feature | **Auris** | Calibre-Web | Audiobookshelf | Koodo Reader |
+|---|---|---|---|---|
+| **Primary Focus** | EPUB → Clean Audiobook + Language Learning | Web Calibre Library | Pre-recorded Audio/Podcasts | E-book Reader |
+| **Broadcast Text Cleaning (CN/EN/JP)** | Built-in Rust pipeline | — | — | Basic |
+| **Word-Level TTS Highlighting** | Yes | — | — | Limited |
+| **OpenAI-Compatible TTS & GPU Cloning** | Yes (Edge / API / Lark) | — | — | Basic |
+| **Vocabulary Memory Loop (Happy Path / Anki)** | Native + Anki Export | — | — | — |
+| **Japanese Auto-Furigana** | Built-in (`lindera`) | — | — | — |
+| **Zotero PDF + Obsidian Sync** | Built-in | — | — | — |
+| **Best When You Want...** | Deep reading, listening & language acquisition | Sharing a massive Calibre catalog | Managing existing MP3/M4B audiobooks | Broad format support (PDF/DJVU/FB2) |
+
+---
+
+## Self-Hosting Auris Cloud (Docker Compose)
+
+Sync your shelf, reading progress, notes, and pre-generated narrations across desktop, browser, and iOS in 3 minutes:
 
 ```bash
-cargo test -p auris-core
-cargo run --release -p auris-core --example dump -- "<书库路径>" [book_id]   # 检查真实书籍的解析效果
+# 1. Start PostgreSQL + Auris Cloud
+POSTGRES_PASSWORD=your_strong_password docker compose up -d
+
+# 2. Create your first admin account
+echo "your_admin_password" | docker compose exec -T auris-cloud auris-cloud add-user admin --admin
 ```
 
-快捷键：空格 播放/暂停，←/→ 上一句/下一句，PageUp/PageDown 上一章/下一章。
+Then open `http://localhost:18097` or log in under **Settings → Cloud Sync** in the desktop app. See [docs/sync-design.md](docs/sync-design.md) for reverse-proxy and production tuning details.
 
-## 许可证
+---
 
-[GPL-3.0](LICENSE)
+## Architecture & Reusable Modules (For Developers)
+
+```mermaid
+flowchart LR
+    Sources["EPUB Files / Folders / Calibre (RO) / Zotero (RO)"] --> Core["auris-core (Rust)\nEPUB Parser · Text Cleaner · Furigana · SQLite"]
+    Core --> Server["auris-server (axum API)"]
+    Core --> TTS["TTS Layer\nEdge · OpenAI-Compat API · Lark GPU"]
+    Server --> Desktop["Tauri Desktop + React Web UI"]
+    Server --> HP["Happy Path / Built-in Vocab & Anki"]
+    Server --> Obsidian["Obsidian Markdown Export"]
+    Server <--> Cloud["auris-cloud (PostgreSQL Sync)"]
+    Cloud <--> iOS["Native SwiftUI iOS App"]
+```
+
+Building your own TTS or reading tool? Feel free to study or reuse the core modules in [`crates/core/src/`](crates/core/src/):
+- [`clean.rs`](crates/core/src/clean.rs) — Multi-pass CN/EN/JP text normalization, footnote/header removal, and natural sentence splitting.
+- [`tts.rs`](crates/core/src/tts.rs) — Content-addressed audio caching, coalesced synthesis, OpenAI-compatible TTS client, and `align_words` UTF-16 word-boundary alignment.
+- [`furigana.rs`](crates/core/src/furigana.rs) — Offline Japanese kanji-to-kana alignment powered by embedded IPADIC (`lindera`).
+- [`happypath.rs`](crates/core/src/happypath.rs) — Inflection lemmatization, stopword filtering, and offline-resilient vocabulary sync client.
+
+Inspect how Auris cleans any real EPUB right from the CLI:
+```bash
+cargo run --release -p auris-core --example dump -- "<library-path>" [book_id]
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Space` | Play / Pause |
+| `←` / `→` | Previous / Next sentence |
+| `PageUp` / `PageDown` | Previous / Next chapter |
+| `Esc` | Close menus & translation cards |
+
+---
+
+## Roadmap
+
+- [x] Direct EPUB drag-and-drop & plain folder libraries (no Calibre required)
+- [x] OpenAI-compatible TTS API (OpenAI, SiliconFlow, Kokoro-FastAPI, Fish Audio, etc.)
+- [x] OpenAI-compatible LLM translation (DeepSeek, OpenAI, Ollama) alongside Gemini
+- [x] Reading themes (Light / Sepia / Dark), typography controls & pronunciation overrides
+- [x] Built-in Vocabulary Book + 1-click Anki / CSV / Markdown export + EPUB notes export
+- [x] Docker Compose one-click self-hosting for Auris Cloud
+- [ ] Happy Path lookup & vocabulary marks on Web Cloud & iOS
+- [ ] Export whole-book narration to chaptered `.m4b` audiobooks
+- [ ] Full-text search across library (`FTS5`) & Happy Path reverse jump-to-passage
+- [ ] Pre-built macOS & Linux desktop releases in GitHub Actions
+
+---
+
+## Contributing & License
+
+Contributions, bug reports, and ideas are warmly welcome—see [CONTRIBUTING.md](CONTRIBUTING.md) to get started!
+
+Licensed under the **[GNU General Public License v3.0](LICENSE)**.

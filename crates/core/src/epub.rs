@@ -293,6 +293,85 @@ pub fn read(path: &Path) -> Result<Document> {
     Ok(Document { title, language, chapters })
 }
 
+/// Lightweight metadata extracted from an EPUB's OPF without parsing chapters.
+#[derive(Debug, Clone)]
+pub struct Metadata {
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub languages: Vec<String>,
+    pub description: Vec<String>,
+    pub cover_href: Option<String>,
+}
+
+/// Reads only `container.xml` and the OPF metadata (fast enough for scanning a folder of EPUBs).
+pub fn read_metadata(path: &Path) -> Result<Metadata> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut zip = Zip::new(zip::ZipArchive::new(BufReader::new(file))?);
+
+    let container = zip.text("META-INF/container.xml")?;
+    let container = roxmltree::Document::parse(&container)?;
+    let opf_path = container
+        .descendants()
+        .find(|n| n.has_tag_name("rootfile"))
+        .and_then(|n| n.attribute("full-path"))
+        .ok_or_else(|| anyhow!("container.xml has no rootfile"))?
+        .to_string();
+    let opf_text = zip.text(&opf_path)?;
+    let opf = roxmltree::Document::parse(&opf_text)?;
+    let opf_dir = parent(&opf_path);
+
+    let meta_all = |name: &str| -> Vec<String> {
+        opf.descendants()
+            .filter(|n| n.tag_name().name() == name && n.parent().is_some_and(|p| p.tag_name().name() == "metadata"))
+            .filter_map(|n| n.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let title = meta_all("title").into_iter().next();
+    let authors = meta_all("creator");
+    let languages = meta_all("language");
+    let description = meta_all("description")
+        .into_iter()
+        .flat_map(|html| {
+            let doc = Html::parse_fragment(&html);
+            let text: String = doc.root_element().text().collect();
+            text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>()
+        })
+        .collect();
+
+    let epub2_cover_id = opf
+        .descendants()
+        .find(|n| {
+            n.tag_name().name() == "meta"
+                && n.attribute("name").is_some_and(|v| v.eq_ignore_ascii_case("cover"))
+        })
+        .and_then(|n| n.attribute("content"))
+        .map(str::to_string);
+
+    let mut cover_href = None;
+    let mut fallback_cover = None;
+    for n in opf.descendants().filter(|n| n.tag_name().name() == "item") {
+        let (Some(id), Some(href)) = (n.attribute("id"), n.attribute("href")) else { continue };
+        let media = n.attribute("media-type").unwrap_or("");
+        let props = n.attribute("properties").unwrap_or("");
+        if props.split_whitespace().any(|p| p == "cover-image") || epub2_cover_id.as_deref() == Some(id) {
+            if media.starts_with("image/") {
+                cover_href = Some(resolve(&opf_dir, href).0);
+                break;
+            }
+        }
+        if fallback_cover.is_none()
+            && media.starts_with("image/")
+            && (id.to_ascii_lowercase().contains("cover") || href.to_ascii_lowercase().contains("cover"))
+        {
+            fallback_cover = Some(resolve(&opf_dir, href).0);
+        }
+    }
+
+    Ok(Metadata { title, authors, languages, description, cover_href: cover_href.or(fallback_cover) })
+}
+
 /// A file inside the EPUB, such as an image a block names.
 pub fn resource(path: &Path, name: &str) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;

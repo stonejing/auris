@@ -296,15 +296,36 @@ export interface DirStats {
   bytes: number;
 }
 
-/** A Calibre library as Auris uses it. */
+/** A Calibre library or plain EPUB folder as Auris uses it. */
 export interface LibraryInfo {
   id: string;
   name: string;
   path: string;
-  /** `metadata.db` is there. */
+  kind?: "calibre" | "folder";
   ok: boolean;
   books: number;
   importable: number;
+}
+
+export interface VocabEntry {
+  id: number;
+  term: string;
+  lemma: string;
+  language: string;
+  reading: string;
+  meaning: string;
+  context: string;
+  book: string | null;
+  book_title: string;
+  seq: number;
+  created_at: string;
+}
+
+export interface PronunciationOverride {
+  id: number;
+  pattern: string;
+  replacement: string;
+  created_at: string;
 }
 
 export interface LibrariesView {
@@ -318,6 +339,15 @@ export interface ConfigView {
   libraries: LibraryInfo[];
   gemini: Secret;
   gemini_model: string;
+  openai_translate_url: string;
+  openai_translate_key: Secret;
+  openai_translate_model: string;
+  translate_provider: "gemini" | "openai";
+  tts_api_url: string;
+  tts_api_key: Secret;
+  tts_api_model: string;
+  tts_api_voices: string;
+  tts_api_instructions: string;
   lark_url: string;
   narrator_voice: string;
   /** The Lark engine for narration; empty for Lark's default. */
@@ -347,6 +377,15 @@ export interface ConfigView {
 export interface ConfigPatch {
   gemini_key?: string;
   gemini_model?: string;
+  openai_translate_url?: string;
+  openai_translate_key?: string;
+  openai_translate_model?: string;
+  translate_provider?: "gemini" | "openai";
+  tts_api_url?: string;
+  tts_api_key?: string;
+  tts_api_model?: string;
+  tts_api_voices?: string;
+  tts_api_instructions?: string;
   lark_url?: string;
   narrator_voice?: string;
   narrator_engine?: string;
@@ -502,6 +541,30 @@ function send<T>(method: string, path: string, body: unknown): Promise<T> {
 /** Books are named by their key, `<library>/<id>`, which is also their URL path. */
 export const api = {
   books: () => request<Book[]>("/books"),
+  uploadEpub: (file: File) =>
+    request<Book>(`/books/upload?name=${encodeURIComponent(file.name)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/epub+zip" },
+      body: file,
+    }),
+  exportBookNotesUrl: (key: string) => apiUrl(`/api/books/${key}/notes/export`),
+  vocab: () => request<VocabEntry[]>("/vocab"),
+  addVocab: (body: {
+    term: string;
+    lemma?: string;
+    language?: string;
+    reading?: string;
+    meaning?: string;
+    context?: string;
+    book?: string;
+    book_title?: string;
+    seq?: number;
+  }) => send<VocabEntry>("POST", "/vocab", body),
+  deleteVocab: (id: number) => request<void>(`/vocab/${id}`, { method: "DELETE" }),
+  exportVocabUrl: (format: "anki" | "csv" | "md") => apiUrl(`/api/vocab/export?format=${format}`),
+  overrides: () => request<PronunciationOverride[]>("/overrides"),
+  addOverride: (pattern: string, replacement: string) => send<PronunciationOverride>("POST", "/overrides", { pattern, replacement }),
+  deleteOverride: (id: number) => request<void>(`/overrides/${id}`, { method: "DELETE" }),
   book: (key: string) => request<BookDetail>(`/books/${key}`),
   coverUrl: (key: string) => apiUrl(`/api/books/${key}/cover`),
   imageUrl: (key: string, path: string) => apiUrl(`/api/books/${key}/image?path=${encodeURIComponent(path)}`),
@@ -586,7 +649,8 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   larkEngines: () => request<LarkEngine[]>("/config/lark/engines"),
-  testService: (what: "gemini" | "lark" | "happypath") => request<TestResult>(`/config/test/${what}`, { method: "POST" }),
+  testService: (what: "gemini" | "openai_translate" | "tts_api" | "lark" | "happypath") =>
+    request<TestResult>(`/config/test/${what}`, { method: "POST" }),
   previewVoice: (voice: string, lang: Lang) =>
     request<{ url: string }>("/tts/preview", {
       method: "POST",

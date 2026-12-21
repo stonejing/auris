@@ -112,8 +112,89 @@ impl Default for LarkConfig {
     }
 }
 
+/// Configuration for any OpenAI-compatible `/audio/speech` TTS API
+/// (OpenAI, SiliconFlow, Fish Audio, Kokoro-FastAPI, GPT-SoVITS / CosyVoice bridges, etc.).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiTtsConfig {
+    /// Base URL (e.g. `https://api.openai.com/v1`, `http://127.0.0.1:8880/v1`), or full `/audio/speech` URL.
+    pub url: String,
+    /// Optional Bearer API key (leave empty for local servers that require no auth).
+    pub key: String,
+    /// Model name (e.g. `tts-1`, `gpt-4o-mini-tts`, `kokoro`, `FunAudioLLM/CosyVoice2-0.5B`).
+    pub model: String,
+    /// Voices offered by this service (e.g. `["alloy", "nova", "shimmer"]`).
+    pub voices: Vec<String>,
+    /// Optional delivery/style instructions (supported by `gpt-4o-mini-tts` and some compatible APIs).
+    pub instructions: String,
+}
+
+impl std::fmt::Debug for OpenAiTtsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiTtsConfig")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("voices", &self.voices)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for OpenAiTtsConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            key: String::new(),
+            model: "tts-1".into(),
+            voices: vec!["alloy".into(), "nova".into(), "shimmer".into(), "echo".into(), "onyx".into(), "fable".into()],
+            instructions: String::new(),
+        }
+    }
+}
+
+impl OpenAiTtsConfig {
+    pub fn from_env() -> Option<Self> {
+        let url = std::env::var("AURIS_TTS_URL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+        let key = std::env::var("AURIS_TTS_KEY").unwrap_or_default().trim().to_string();
+        let model = std::env::var("AURIS_TTS_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "tts-1".into());
+        let voices = std::env::var("AURIS_TTS_VOICES")
+            .ok()
+            .map(|s| parse_voice_list(&s))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| Self::default().voices);
+        let instructions = std::env::var("AURIS_TTS_INSTRUCTIONS").unwrap_or_default().trim().to_string();
+        Some(Self { url, key, model, voices, instructions })
+    }
+
+    pub fn effective_voices(&self) -> Vec<String> {
+        let list: Vec<String> = self.voices.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if list.is_empty() { Self::default().voices } else { list }
+    }
+
+    pub fn speech_url(&self) -> String {
+        let base = self.url.trim().trim_end_matches('/');
+        if base.ends_with("/audio/speech") {
+            base.to_string()
+        } else {
+            format!("{base}/audio/speech")
+        }
+    }
+}
+
+/// Splits a comma/newline/semicolon-separated list of voice names.
+pub fn parse_voice_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| matches!(c, ',' | '，' | ';' | '\n' | '\r'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 /// What to tell the user when Lark does not answer.
-const START_LARK: &str = r"请先启动 Lark：运行 D:\Code\project\lark\start.ps1，或在任务计划程序里启动 Lark 任务";
+const START_LARK: &str = "请先启动本地 Lark 语音服务，或在设置中切换到其他 TTS 服务";
 
 /// Edge Read Aloud voices worth offering first, with friendlier names; also
 /// the whole list while Edge's own cannot be fetched.
@@ -156,6 +237,7 @@ pub fn clip_key(text: &str, voice: &str, engine: &str, style: &str) -> String {
 pub struct Tts {
     dir: PathBuf,
     lark: Lark,
+    openai: std::sync::RwLock<Option<OpenAiTts>>,
     /// Edge's voices, once it has answered.
     edge_voices: std::sync::Mutex<Option<Vec<Voice>>>,
     permits: Semaphore,
@@ -168,20 +250,52 @@ impl Tts {
         Ok(Self {
             dir: cache_dir,
             lark: Lark::new(lark),
+            openai: std::sync::RwLock::new(None),
             edge_voices: Default::default(),
             permits: Semaphore::new(3),
             inflight: Mutex::default(),
         })
     }
 
+    /// Replaces the OpenAI-compatible TTS API client; applies immediately.
+    pub fn set_openai(&self, cfg: Option<OpenAiTtsConfig>) {
+        let client = cfg.filter(|c| !c.url.trim().is_empty()).map(OpenAiTts::new);
+        *self.openai.write().unwrap() = client;
+    }
+
     /// The voices for Chinese, English and Japanese: the Edge ones in
-    /// [`EDGE_VOICES`], then Lark's while it is running, then the rest of Edge's.
+    /// [`EDGE_VOICES`], then OpenAI-compatible API voices (if configured),
+    /// then Lark's while it is running, then the rest of Edge's.
     pub async fn voices(&self) -> Vec<Voice> {
         let mut out = self.edge_voice_list().await;
+        let mut extra = self.openai_voices();
         // Asked every time, so voices and engines added in Lark show up without a restart.
         match self.lark_voices().await {
-            Ok(lark) => drop(out.splice(EDGE_VOICES.len()..EDGE_VOICES.len(), lark)),
+            Ok(lark) => extra.extend(lark),
             Err(e) => tracing::debug!("Lark voices: {e:#}"),
+        }
+        if !extra.is_empty() {
+            let at = EDGE_VOICES.len().min(out.len());
+            out.splice(at..at, extra);
+        }
+        out
+    }
+
+    fn openai_voices(&self) -> Vec<Voice> {
+        let guard = self.openai.read().unwrap();
+        let Some(client) = guard.as_ref() else { return Vec::new() };
+        let model = client.cfg.model.trim();
+        let voices = client.cfg.effective_voices();
+        let mut out = Vec::new();
+        for lang in [Lang::Zh, Lang::En, Lang::Ja] {
+            for v in &voices {
+                let label = if model.is_empty() {
+                    format!("API · {v}")
+                } else {
+                    format!("API · {v}（{model}）")
+                };
+                out.push(Voice { id: format!("openai:{v}"), lang, name: label });
+            }
         }
         out
     }
@@ -260,6 +374,18 @@ impl Tts {
     }
 
     pub fn key(&self, text: &str, voice: &str) -> String {
+        if voice.starts_with("openai:") {
+            let guard = self.openai.read().unwrap();
+            if let Some(client) = guard.as_ref() {
+                let digest = Sha256::digest(format!(
+                    "{voice}|{}|{}|{}|{text}",
+                    client.cfg.speech_url(),
+                    client.cfg.model,
+                    client.cfg.instructions
+                ));
+                return hex::encode(&digest[..16]);
+            }
+        }
         clip_key(text, voice, &self.lark.cfg.engine, &self.lark.cfg.style)
     }
 
@@ -322,6 +448,16 @@ impl Tts {
                 words = w;
                 (audio, "mp3")
             }
+            "openai" => {
+                let client = self
+                    .openai
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| anyhow!("还没有配置自定义 TTS API（请在设置 → 开放语音 API 中填写服务地址）"))?;
+                let _permit = self.permits.acquire().await?;
+                client.tts(text, name).await?
+            }
             other => bail!("unknown TTS provider {other}"),
         };
         // Timings first, so a clip that exists always has its timings next to it.
@@ -335,6 +471,81 @@ impl Tts {
     /// Whether Lark is up and has the narrator's voice.
     pub async fn narrator_ready(&self) -> Result<()> {
         self.lark.check().await.map(|_| ())
+    }
+}
+
+/// Tests an OpenAI-compatible `/audio/speech` service with a short sample sentence.
+pub async fn test_openai_tts(cfg: &OpenAiTtsConfig) -> Result<String> {
+    if cfg.url.trim().is_empty() {
+        bail!("请先填写 TTS API 地址");
+    }
+    let client = OpenAiTts::new(cfg.clone());
+    let voices = cfg.effective_voices();
+    let voice = voices.first().map(String::as_str).unwrap_or("alloy");
+    let (bytes, ext) = client.tts("Hello, Auris.", voice).await?;
+    Ok(format!("连接成功（模型 {}，声音 {}，返回 {:.1} KB {}）", cfg.model, voice, bytes.len() as f64 / 1024.0, ext.to_uppercase()))
+}
+
+#[derive(Clone)]
+struct OpenAiTts {
+    cfg: OpenAiTtsConfig,
+    http: reqwest::Client,
+}
+
+impl OpenAiTts {
+    fn new(cfg: OpenAiTtsConfig) -> Self {
+        Self { cfg, http: reqwest::Client::new() }
+    }
+
+    async fn tts(&self, text: &str, voice: &str) -> Result<(Vec<u8>, &'static str)> {
+        let mut body = serde_json::json!({
+            "model": self.cfg.model,
+            "input": text,
+            "voice": voice,
+            "response_format": "mp3",
+        });
+        if !self.cfg.instructions.trim().is_empty() {
+            body["instructions"] = serde_json::json!(self.cfg.instructions.trim());
+        }
+        let url = self.cfg.speech_url();
+        let mut req = self.http.post(&url).json(&body).timeout(Duration::from_secs(60));
+        if !self.cfg.key.trim().is_empty() {
+            req = req.bearer_auth(self.cfg.key.trim());
+        }
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() {
+                anyhow!("连不上 TTS API（{url}），请检查地址和网络")
+            } else if e.is_timeout() {
+                anyhow!("TTS API（{url}）响应超时")
+            } else {
+                anyhow!("TTS API 请求失败：{e}")
+            }
+        })?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bytes = resp.bytes().await?.to_vec();
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+                        .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(240).collect());
+            bail!("TTS API 返回 HTTP {status}：{detail}");
+        }
+        if bytes.is_empty() {
+            bail!("TTS API 没有返回音频数据（声音 {voice}）");
+        }
+        let ext = if content_type.contains("wav") || bytes.starts_with(b"RIFF") { "wav" } else { "mp3" };
+        Ok((bytes, ext))
     }
 }
 
@@ -609,7 +820,27 @@ mod tests {
         // Nothing listens on port 9 (discard) here.
         let lark = Lark::new(LarkConfig { url: "http://127.0.0.1:9".into(), ..LarkConfig::default() });
         let err = format!("{:#}", lark.tts("你好", "default", "", "").await.unwrap_err());
-        assert!(err.contains("start.ps1"), "{err}");
+        assert!(err.contains("Lark"), "{err}");
+    }
+
+    #[test]
+    fn openai_tts_voices_and_keys() {
+        let dir = std::env::temp_dir();
+        let tts = Tts::new(dir, LarkConfig::default()).unwrap();
+        let cfg = OpenAiTtsConfig {
+            url: "https://api.openai.com/v1".into(),
+            key: "sk-test".into(),
+            model: "tts-1".into(),
+            voices: vec!["nova".into(), "alloy".into()],
+            instructions: String::new(),
+        };
+        assert_eq!(cfg.speech_url(), "https://api.openai.com/v1/audio/speech");
+        tts.set_openai(Some(cfg.clone()));
+        let k1 = tts.key("Hello", "openai:nova");
+        tts.set_openai(Some(OpenAiTtsConfig { model: "gpt-4o-mini-tts".into(), ..cfg }));
+        let k2 = tts.key("Hello", "openai:nova");
+        assert_ne!(k1, k2);
+        assert_eq!(parse_voice_list("alloy, nova，shimmer\necho"), vec!["alloy", "nova", "shimmer", "echo"]);
     }
 
     #[test]

@@ -86,6 +86,31 @@ pub struct PaperNote {
     pub created_at: String,
 }
 
+/// A word saved in the built-in vocabulary book (standalone fallback & local mirror).
+#[derive(Debug, Clone, Serialize)]
+pub struct VocabEntry {
+    pub id: i64,
+    pub term: String,
+    pub lemma: String,
+    pub language: String,
+    pub reading: String,
+    pub meaning: String,
+    pub context: String,
+    pub book: Option<BookKey>,
+    pub book_title: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
+/// A user-defined pronunciation override applied to TTS text before synthesis.
+#[derive(Debug, Clone, Serialize)]
+pub struct PronunciationOverride {
+    pub id: i64,
+    pub pattern: String,
+    pub replacement: String,
+    pub created_at: String,
+}
+
 /// A word looked up in a paper, with the sentence it was in; the latest lookup wins.
 #[derive(Debug, Clone, Serialize)]
 pub struct PaperWord {
@@ -170,6 +195,15 @@ CREATE TABLE IF NOT EXISTS listening(
 CREATE TABLE IF NOT EXISTS paper_words(
   paper TEXT NOT NULL, term TEXT NOT NULL, page INTEGER NOT NULL, sentence TEXT NOT NULL,
   meaning TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(paper, term)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS vocab(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, term TEXT NOT NULL, lemma TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT 'en', reading TEXT NOT NULL DEFAULT '', meaning TEXT NOT NULL DEFAULT '',
+  context TEXT NOT NULL DEFAULT '', lib TEXT NOT NULL DEFAULT '', book INTEGER NOT NULL DEFAULT 0,
+  book_title TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+  UNIQUE(language, term));
+CREATE TABLE IF NOT EXISTS overrides(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, pattern TEXT NOT NULL UNIQUE, replacement TEXT NOT NULL,
+  created_at TEXT NOT NULL);
 ";
 
 /// `PRAGMA user_version` once books are keyed by library.
@@ -923,6 +957,128 @@ impl Store {
             params![book.lib, book.id, rev],
         )?;
         Ok(())
+    }
+
+    pub fn list_vocab(&self) -> Result<Vec<VocabEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, term, lemma, language, reading, meaning, context, lib, book, book_title, seq, created_at
+             FROM vocab ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let lib: String = r.get(7)?;
+            let book_id: i64 = r.get(8)?;
+            Ok(VocabEntry {
+                id: r.get(0)?,
+                term: r.get(1)?,
+                lemma: r.get(2)?,
+                language: r.get(3)?,
+                reading: r.get(4)?,
+                meaning: r.get(5)?,
+                context: r.get(6)?,
+                book: (!lib.is_empty() && book_id > 0).then(|| BookKey::new(lib, book_id)),
+                book_title: r.get(9)?,
+                seq: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_vocab(
+        &self,
+        term: &str,
+        lemma: &str,
+        language: &str,
+        reading: &str,
+        meaning: &str,
+        context: &str,
+        book: Option<&BookKey>,
+        book_title: &str,
+        seq: i64,
+    ) -> Result<VocabEntry> {
+        let at = now();
+        let (lib, book_id) = book.map(|b| (b.lib.as_str(), b.id)).unwrap_or(("", 0));
+        self.conn.execute(
+            "INSERT INTO vocab (term, lemma, language, reading, meaning, context, lib, book, book_title, seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(language, term) DO UPDATE SET
+               lemma = CASE WHEN excluded.lemma != '' THEN excluded.lemma ELSE vocab.lemma END,
+               reading = CASE WHEN excluded.reading != '' THEN excluded.reading ELSE vocab.reading END,
+               meaning = CASE WHEN excluded.meaning != '' THEN excluded.meaning ELSE vocab.meaning END,
+               context = CASE WHEN excluded.context != '' THEN excluded.context ELSE vocab.context END,
+               lib = CASE WHEN excluded.lib != '' THEN excluded.lib ELSE vocab.lib END,
+               book = CASE WHEN excluded.book > 0 THEN excluded.book ELSE vocab.book END,
+               book_title = CASE WHEN excluded.book_title != '' THEN excluded.book_title ELSE vocab.book_title END,
+               seq = CASE WHEN excluded.book > 0 THEN excluded.seq ELSE vocab.seq END,
+               created_at = excluded.created_at",
+            params![term, lemma, language, reading, meaning, context, lib, book_id, book_title, seq, at],
+        )?;
+        let entry = self.conn.query_row(
+            "SELECT id, term, lemma, language, reading, meaning, context, lib, book, book_title, seq, created_at
+             FROM vocab WHERE language = ?1 AND term = ?2",
+            params![language, term],
+            |r| {
+                let lib: String = r.get(7)?;
+                let book_id: i64 = r.get(8)?;
+                Ok(VocabEntry {
+                    id: r.get(0)?,
+                    term: r.get(1)?,
+                    lemma: r.get(2)?,
+                    language: r.get(3)?,
+                    reading: r.get(4)?,
+                    meaning: r.get(5)?,
+                    context: r.get(6)?,
+                    book: (!lib.is_empty() && book_id > 0).then(|| BookKey::new(lib, book_id)),
+                    book_title: r.get(9)?,
+                    seq: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            },
+        )?;
+        Ok(entry)
+    }
+
+    pub fn delete_vocab(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM vocab WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn list_overrides(&self) -> Result<Vec<PronunciationOverride>> {
+        let mut stmt = self.conn.prepare("SELECT id, pattern, replacement, created_at FROM overrides ORDER BY length(pattern) DESC, id DESC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PronunciationOverride { id: r.get(0)?, pattern: r.get(1)?, replacement: r.get(2)?, created_at: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_override(&self, pattern: &str, replacement: &str) -> Result<PronunciationOverride> {
+        let at = now();
+        self.conn.execute(
+            "INSERT INTO overrides (pattern, replacement, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(pattern) DO UPDATE SET replacement = excluded.replacement, created_at = excluded.created_at",
+            params![pattern, replacement, at],
+        )?;
+        let row = self.conn.query_row(
+            "SELECT id, pattern, replacement, created_at FROM overrides WHERE pattern = ?1",
+            [pattern],
+            |r| Ok(PronunciationOverride { id: r.get(0)?, pattern: r.get(1)?, replacement: r.get(2)?, created_at: r.get(3)? }),
+        )?;
+        Ok(row)
+    }
+
+    pub fn delete_override(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM overrides WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn apply_overrides(&self, text: &str) -> Result<String> {
+        let rules = self.list_overrides()?;
+        let mut out = text.to_string();
+        for r in rules {
+            if !r.pattern.is_empty() {
+                out = out.replace(&r.pattern, &r.replacement);
+            }
+        }
+        Ok(out)
     }
 }
 

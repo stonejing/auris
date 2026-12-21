@@ -12,7 +12,7 @@ use std::sync::Arc;
 use auris_core::clean::Lang;
 use auris_core::config::{self, Config, LibraryConfig};
 use auris_core::happypath::HappyPath;
-use auris_core::translate::Gemini;
+use auris_core::translate::{Gemini, OpenAiTranslator};
 use auris_core::tts;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -61,7 +61,9 @@ pub struct LibraryView {
     id: String,
     name: String,
     path: String,
-    /// `metadata.db` is there.
+    /// `"calibre"` (has `metadata.db`) or `"folder"` (plain EPUB directory).
+    kind: &'static str,
+    /// Folder exists and is readable.
     ok: bool,
     books: usize,
     importable: usize,
@@ -72,6 +74,15 @@ pub struct ConfigView {
     libraries: Vec<LibraryView>,
     gemini: Secret,
     gemini_model: String,
+    openai_translate_url: String,
+    openai_translate_key: Secret,
+    openai_translate_model: String,
+    translate_provider: String,
+    tts_api_url: String,
+    tts_api_key: Secret,
+    tts_api_model: String,
+    tts_api_voices: String,
+    tts_api_instructions: String,
     lark_url: String,
     narrator_voice: String,
     /// The Lark engine for narration; empty for Lark's default.
@@ -128,11 +139,13 @@ fn library_views(s: &AppState, cfgs: &[LibraryConfig]) -> Vec<LibraryView> {
     cfgs.iter()
         .map(|c| {
             let (books, importable) = counts.get(c.id.as_str()).copied().unwrap_or_default();
+            let is_calibre = c.path.join("metadata.db").is_file();
             LibraryView {
                 id: c.id.clone(),
                 name: c.name.clone(),
                 path: c.path.display().to_string(),
-                ok: c.path.join("metadata.db").is_file(),
+                kind: if is_calibre { "calibre" } else { "folder" },
+                ok: is_calibre || c.path.is_dir(),
                 books,
                 importable,
             }
@@ -152,10 +165,27 @@ fn view(s: &AppState) -> Result<ConfigView, ApiError> {
         let store = s.store.lock().unwrap();
         (store.translation_count()?, store.hp_pending_count()?)
     };
+    let tts_api = saved.openai_tts.as_ref();
+    let openai_tr = saved.openai_translate.as_ref();
+    let translate_provider = saved
+        .translate_provider
+        .clone()
+        .unwrap_or_else(|| if saved.gemini.is_none() && openai_tr.is_some() { "openai".into() } else { "gemini".into() });
     Ok(ConfigView {
         libraries: library_views(s, &saved.libraries),
         gemini: secret(saved.gemini.as_ref().map(|g| g.key.as_str())),
         gemini_model: saved.gemini.as_ref().map(|g| g.model.clone()).unwrap_or_else(|| "gemini-3.1-flash-lite".into()),
+        openai_translate_url: openai_tr.map(|c| c.url.clone()).unwrap_or_default(),
+        openai_translate_key: secret(openai_tr.map(|c| c.key.as_str())),
+        openai_translate_model: openai_tr.map(|c| c.model.clone()).unwrap_or_else(|| "gpt-4o-mini".into()),
+        translate_provider,
+        tts_api_url: tts_api.map(|c| c.url.clone()).unwrap_or_default(),
+        tts_api_key: secret(tts_api.map(|c| c.key.as_str())),
+        tts_api_model: tts_api.map(|c| c.model.clone()).unwrap_or_else(|| "tts-1".into()),
+        tts_api_voices: tts_api
+            .map(|c| c.effective_voices().join(", "))
+            .unwrap_or_else(|| "alloy, nova, shimmer, echo, onyx, fable".into()),
+        tts_api_instructions: tts_api.map(|c| c.instructions.clone()).unwrap_or_default(),
         lark_url: saved.lark.url.clone(),
         narrator_voice: saved.lark.voice.clone(),
         narrator_engine: saved.lark.engine.clone(),
@@ -188,6 +218,15 @@ pub async fn get_config(State(s): S) -> ApiResult<ConfigView> {
 pub struct ConfigPatch {
     gemini_key: Option<String>,
     gemini_model: Option<String>,
+    openai_translate_url: Option<String>,
+    openai_translate_key: Option<String>,
+    openai_translate_model: Option<String>,
+    translate_provider: Option<String>,
+    tts_api_url: Option<String>,
+    tts_api_key: Option<String>,
+    tts_api_model: Option<String>,
+    tts_api_voices: Option<String>,
+    tts_api_instructions: Option<String>,
     lark_url: Option<String>,
     narrator_voice: Option<String>,
     /// `""` goes back to Lark's default engine.
@@ -237,6 +276,65 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
     let mut json = config::read_file(&data_dir)?;
 
     set_secret_section(&mut json, "gemini", p.gemini_key.as_deref(), &[("model", p.gemini_model.as_ref())]);
+    if let Some(provider) = p.translate_provider.as_deref() {
+        if matches!(provider, "gemini" | "openai") {
+            json.insert("translate_provider".into(), json!(provider));
+        }
+    }
+    if p.openai_translate_url.is_some() || p.openai_translate_key.is_some() || p.openai_translate_model.is_some() {
+        if p.openai_translate_url.as_deref().is_some_and(|u| u.trim().is_empty()) {
+            json.remove("openai_translate");
+        } else {
+            if let Some(url) = p.openai_translate_url.as_deref().map(str::trim) {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(ApiError::unprocessable("翻译 API 地址要以 http:// 或 https:// 开头"));
+                }
+            }
+            let sec = section(&mut json, "openai_translate");
+            if let Some(url) = &p.openai_translate_url {
+                sec.insert("url".into(), Value::String(url.trim().into()));
+            }
+            if let Some(key) = &p.openai_translate_key {
+                sec.insert("key".into(), Value::String(key.trim().into()));
+            }
+            if let Some(model) = &p.openai_translate_model {
+                sec.insert("model".into(), Value::String(model.trim().into()));
+            }
+        }
+    }
+    if p.tts_api_url.is_some()
+        || p.tts_api_key.is_some()
+        || p.tts_api_model.is_some()
+        || p.tts_api_voices.is_some()
+        || p.tts_api_instructions.is_some()
+    {
+        if p.tts_api_url.as_deref().is_some_and(|u| u.trim().is_empty()) {
+            json.remove("openai_tts");
+        } else {
+            if let Some(url) = p.tts_api_url.as_deref().map(str::trim) {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(ApiError::unprocessable("TTS API 地址要以 http:// 或 https:// 开头"));
+                }
+            }
+            let sec = section(&mut json, "openai_tts");
+            if let Some(url) = &p.tts_api_url {
+                sec.insert("url".into(), Value::String(url.trim().into()));
+            }
+            if let Some(key) = &p.tts_api_key {
+                sec.insert("key".into(), Value::String(key.trim().into()));
+            }
+            if let Some(model) = &p.tts_api_model {
+                sec.insert("model".into(), Value::String(model.trim().into()));
+            }
+            if let Some(voices) = &p.tts_api_voices {
+                let parsed = tts::parse_voice_list(voices);
+                sec.insert("voices".into(), serde_json::to_value(parsed)?);
+            }
+            if let Some(instructions) = &p.tts_api_instructions {
+                sec.insert("instructions".into(), Value::String(instructions.trim().into()));
+            }
+        }
+    }
     if let Some(url) = &p.happypath_url {
         let has_key = p.happypath_key.as_deref().is_some_and(|k| !k.trim().is_empty());
         if has_key && !(url.trim().starts_with("http://") || url.trim().starts_with("https://")) {
@@ -311,8 +409,9 @@ pub async fn put_config(State(s): S, Json(p): Json<ConfigPatch>) -> ApiResult<Co
             return Err(ApiError::unprocessable(format!("设置无效：{e:#}")));
         }
     };
-    // Translation applies immediately.
-    *s.gemini.write().unwrap() = saved.gemini.map(|g| Arc::new(Gemini::new(g)));
+    // Translation and OpenAI-compatible TTS apply immediately.
+    *s.translator.write().unwrap() = crate::translator_from(&saved);
+    s.tts.set_openai(saved.openai_tts);
     // So does Happy Path.
     *s.happypath.write().unwrap() = saved.happypath.map(|h| Arc::new(HappyPath::new(h)));
     s.hp_marks.lock().unwrap().clear();
@@ -349,6 +448,20 @@ pub async fn test_service(UrlPath(what): UrlPath<String>) -> ApiResult<TestResul
                     .await
                     .map(|t| format!("{model} 可用：good morning → {}", t.translation))
             }
+        },
+        "openai_translate" => match cfg.openai_translate {
+            None => Err(anyhow::anyhow!("还没有填写 OpenAI 兼容翻译 API 地址")),
+            Some(c) => {
+                let model = c.model.clone();
+                OpenAiTranslator::new(c)
+                    .translate("good morning", "", Lang::En, Lang::Zh)
+                    .await
+                    .map(|t| format!("{model} 可用：good morning → {}", t.translation))
+            }
+        },
+        "tts_api" => match cfg.openai_tts {
+            None => Err(anyhow::anyhow!("还没有填写 TTS API 地址")),
+            Some(c) => tts::test_openai_tts(&c).await,
         },
         "happypath" => match cfg.happypath {
             None => Err(anyhow::anyhow!("还没有填写 Happy Path 地址和密钥")),
@@ -482,11 +595,11 @@ fn libraries_view(s: &AppState) -> Result<LibrariesView, ApiError> {
     Ok(LibrariesView { libraries: library_views(s, &running), overridden: std::env::var_os("AURIS_LIBRARY").is_some() })
 }
 
-/// A Calibre library folder, checked.
+/// A Calibre library folder or a plain EPUB directory, checked.
 fn library_path(path: &str) -> Result<PathBuf, ApiError> {
     let path = PathBuf::from(path.trim().trim_matches('"'));
-    if !path.join("metadata.db").is_file() {
-        return Err(ApiError::unprocessable("这个文件夹里没有 metadata.db，不是 Calibre 书库"));
+    if !path.is_dir() {
+        return Err(ApiError::unprocessable("这个文件夹不存在，请检查路径是否正确"));
     }
     Ok(path)
 }
