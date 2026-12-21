@@ -1,7 +1,7 @@
 # Deploys Auris Cloud whenever master changes it (docs/sync-design.md §12):
-#   api    builds auris-cloud and installs it on oracle-test (auris-api.forgotway.com)
+#   api    builds auris-cloud and installs it on oracle-test (auris-api.stonejing.com)
 #   pages  builds the landing page and the web app and publishes them to Cloudflare Pages
-#          (auris.forgotway.com, project "auris")
+#          (auris.stonejing.com, project "auris")
 #
 # Secrets. Without them the jobs still build and test, and warn that nothing was deployed:
 #   ORACLE_TEST_DEPLOY_KEY   a private SSH key that oracle-test's ubuntu account allows to run

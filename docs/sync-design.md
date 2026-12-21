@@ -7,7 +7,7 @@
 ## 1. 各端的角色
 
 ```
-   auris.forgotway.com (Cloudflare Pages)        auris-api.forgotway.com (oracle-test)
+   auris.stonejing.com (Cloudflare Pages)        auris-api.stonejing.com (oracle-test)
    ├─ /       落地页 (site/public)               nginx，只接受来自 Cloudflare 的请求
    └─ /app/   网页版 (web, build:cloud)  ──────►  ├─ /api/    auris-cloud (127.0.0.1:18097)
                                                    └─ /_media/ 封面和音频，由 nginx 直接发
@@ -172,7 +172,7 @@ oracle-test 还剩 34G。
 - **账号**：用户名 + 密码（argon2 哈希），存在 `users` 表。没有公开注册：第一个账号在服务器上用 `echo 密码 | auris-cloud add-user 名字` 创建（第一个总是管理员），之后由管理员在网页版的「设置 → 用户管理」里新建、重置密码（同时让那人的其他设备退出）或删除（连同他的所有数据）。每人可以在「设置 → 账号」里改自己的密码。
 - **数据按用户隔离**：书、句子、进度、笔记、语速、设置和设备都带 `owner` 列，所有查询都按它过滤；同一本书（同一个 Calibre uuid）在不同用户那里是两份。Edge 音频按内容寻址，所有人共用，不含个人信息；精品音频按用户分开（见 5.3）。
 - **设备 token**：每个设备第一次用用户名和密码登录，`POST /api/auth/login` 返回一个随机 32 字节的 token，库里只存它的哈希，带设备名和最后使用时间。桌面版把 token 存在 `config.json` 的 `cloud` 一节，iOS 存在 Keychain 里，网页版用 `HttpOnly; Secure; SameSite=Lax` 的 cookie。设置页里能看到自己的所有设备，可以退出任意一个。
-- **跨域**：网页版在 `auris.forgotway.com`，API 在 `auris-api.forgotway.com`。两者同属 forgotway.com，cookie 算同站，会随请求发送；API 只对 `AURIS_WEB_ORIGINS` 里的来源允许带凭据的跨域请求。
+- **跨域**：网页版在 `auris.stonejing.com`，API 在 `auris-api.stonejing.com`。两者同属 stonejing.com，cookie 算同站，会随请求发送；API 只对 `AURIS_WEB_ORIGINS` 里的来源允许带凭据的跨域请求。
 - nginx 和 retroword 一样，只接受来自 Cloudflare 的请求（`$from_cloudflare`），并设置 `client_max_body_size 100m`，和 Cloudflare 免费版单次请求 100MB 的上限一致。
 
 ## 7. 部署（oracle-test）
@@ -184,7 +184,7 @@ oracle-test 还剩 34G。
 /opt/auris/server.prev     上一个版本，用于回滚
 /etc/auris.env             DATABASE_URL、AURIS_WEB_ORIGINS
 /var/lib/auris/media/      封面（按用户分目录）和音频
-/etc/nginx/sites-available/auris   auris-api.forgotway.com，Let's Encrypt（证书签好后再启用）
+/etc/nginx/sites-available/auris   auris-api.stonejing.com，Let's Encrypt（证书签好后再启用）
 ```
 
 systemd 单元 `auris.service`：`User=ubuntu`、`127.0.0.1:18097`（18090 已被 burrow 占用）、`MemoryMax=200M`、`Requires=postgresql.service`、`Restart=on-failure`。
@@ -230,7 +230,7 @@ ios              新增：SwiftUI App，用 XcodeGen 的 project.yml 生成 Xcod
 
 | 阶段 | 内容 | 完成后能做什么 |
 |---|---|---|
-| **P0 基础设施** | 域名 auris.forgotway.com；数据库 auris；每晚备份到 oracle-network | — |
+| **P0 基础设施** | 域名 auris.stonejing.com；数据库 auris；每晚备份到 oracle-network | — |
 | **P1 云端和同步** | `crates/cloud` 和 `crates/proto`；桌面版推送书、同步进度和笔记；网页版在线播放（Edge 走云端）；设备 token；`cloud.yml` 自动部署 | 手机先用 Safari 在线听，进度和电脑同步 |
 | **P2 精品音频** | 已完成：桌面版把预生成队列里的书已生成的句子编码成 MP3 后上传（`crates/server/src/narration.rs`，每 5 分钟看一次），云端优先播放；磁盘低于 5G 拒收。`clips/premium` 随每晚的 `pg-backup` 同步到 oracle-network（要先做完第 12 节第 3 步）。还没做：章节包、远程预生成队列 | 各端都能听到 Lark 生成的精品朗读 |
 | **P3 iOS 第一版** | 书架、章节包播放、锁屏、离线下载、同步；TestFlight | iPhone 上离线连续听书 |
@@ -243,7 +243,7 @@ P1 完成后就已经能用了：iPhone 上的 Safari 用的是同一个网页�
 1. **Apple 开发者账号**：有没有付费账号（99 美元/年）？决定 iOS 走 TestFlight，还是只在 Mac mini 上用 Xcode 直接装到手机（免费账号 7 天要重新签名）。
 2. **论文（Zotero）的进度要不要也同步？** 第一版先不做。
 
-已按默认处理：域名用 `auris.forgotway.com`；云端书架按 4.4 节的规则。
+已按默认处理：域名用 `auris.stonejing.com`；云端书架按 4.4 节的规则。
 
 P1 已知的不足：
 
@@ -260,16 +260,16 @@ P1 已知的不足：
   - `auris.service` 已在 127.0.0.1:18097 运行；
   - 第一个管理员账号 `stonejing`；
   - nginx 配置放在 `sites-available/auris`，还没启用。
-- **Cloudflare Pages**：`auris` 项目已发布，自定义域名 `auris.forgotway.com` 已添加，等待 DNS。
+- **Cloudflare Pages**：`auris` 项目已发布，自定义域名 `auris.stonejing.com` 已添加，等待 DNS。
 
 还要你手动做的：
 
-1. **两条 DNS 记录**（Cloudflare → forgotway.com → DNS，都开启代理/橙色云朵）：
+1. **两条 DNS 记录**（Cloudflare → stonejing.com → DNS，都开启代理/橙色云朵）：
    - `CNAME  auris      →  auris-d8k.pages.dev`
    - `A      auris-api  →  oracle-test 的 IP`
 2. **API 的证书**：DNS 生效后，在 oracle-test 上执行：
    ```bash
-   sudo certbot certonly --webroot -w /var/www/acme -d auris-api.forgotway.com
+   sudo certbot certonly --webroot -w /var/www/acme --cert-name auris-api.stonejing.com -d auris-api.stonejing.com -d auris-api.forgotway.com
    sudo ln -s /etc/nginx/sites-available/auris /etc/nginx/sites-enabled/auris
    sudo nginx -t && sudo systemctl reload nginx
    ```

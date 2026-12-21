@@ -412,7 +412,7 @@ pub async fn status(State(s): S) -> ApiResult<StatusView> {
 }
 
 /// Where Auris Cloud's API is unless the settings say otherwise.
-pub const DEFAULT_URL: &str = "https://auris-api.forgotway.com";
+pub const DEFAULT_URL: &str = "https://auris-api.stonejing.com";
 
 #[derive(Deserialize)]
 pub struct LoginBody {

@@ -13,7 +13,7 @@
   <a href="https://github.com/stonejing/auris/releases/latest"><img src="https://img.shields.io/github/v/release/stonejing/auris?style=flat-square&color=b4532a" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20%2B%20React%20%2B%20SwiftUI-2b2520?style=flat-square" alt="Tech Stack" />
-  <a href="https://auris.forgotway.com"><img src="https://img.shields.io/badge/website-auris.forgotway.com-8a7d6f?style=flat-square" alt="Website" /></a>
+  <a href="https://auris.stonejing.com"><img src="https://img.shields.io/badge/website-auris.stonejing.com-8a7d6f?style=flat-square" alt="Website" /></a>
 </p>
 
 <p align="center">

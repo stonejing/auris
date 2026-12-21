@@ -1,4 +1,4 @@
-// Puts together what Cloudflare Pages serves at auris.forgotway.com: the landing page (public/)
+// Puts together what Cloudflare Pages serves at auris.stonejing.com: the landing page (public/)
 // at the root and the web app (web/dist-cloud, from `npm run build:cloud`) under /app/.
 //   node site/build.mjs        → site/dist
 import { cpSync, existsSync, rmSync } from "node:fs";

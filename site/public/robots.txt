@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://auris.forgotway.com/sitemap.xml
+Sitemap: https://auris.stonejing.com/sitemap.xml

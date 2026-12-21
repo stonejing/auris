@@ -7,7 +7,7 @@
 //! | variable | |
 //! |---|---|
 //! | `DATABASE_URL` | PostgreSQL, e.g. `postgres://auris:…@127.0.0.1/auris` |
-//! | `AURIS_WEB_ORIGINS` | where the web interface is served from, comma-separated (`https://auris.forgotway.com`): those pages may call the API with their login cookie |
+//! | `AURIS_WEB_ORIGINS` | where the web interface is served from, comma-separated (`https://auris.stonejing.com`): those pages may call the API with their login cookie |
 //! | `AURIS_BIND` | `127.0.0.1:18097` |
 //! | `AURIS_MEDIA_DIR` | `/var/lib/auris/media`: covers and audio |
 //! | `AURIS_WEB_DIR` | a built web interface to serve too (for trying it locally) |

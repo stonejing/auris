@@ -15,7 +15,7 @@ final class Account {
     private static let keychainService = "com.forgotway.auris"
     private static let keychainAccount = "token"
     /// Auris Cloud's API; only changed for trying another server.
-    nonisolated static let defaultURL = "https://auris-api.forgotway.com"
+    nonisolated static let defaultURL = "https://auris-api.stonejing.com"
 
     var savedURL: String { UserDefaults.standard.string(forKey: Self.urlKey) ?? Self.defaultURL }
     /// Who is logged in, as they typed it.
